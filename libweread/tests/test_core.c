@@ -1,0 +1,830 @@
+#include "wr_internal.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <zlib.h>
+
+static int g_tests_run = 0;
+static int g_tests_failed = 0;
+
+#define ASSERT_TRUE(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        g_tests_failed++; \
+        return; \
+    } \
+} while (0)
+
+#define ASSERT_EQ_INT(a, b) do { \
+    long long _va = (long long)(a), _vb = (long long)(b); \
+    if (_va != _vb) { \
+        fprintf(stderr, "FAIL %s:%d: %s (%lld) != %s (%lld)\n", \
+                __FILE__, __LINE__, #a, _va, #b, _vb); \
+        g_tests_failed++; \
+        return; \
+    } \
+} while (0)
+
+#define ASSERT_EQ_STR(a, b) do { \
+    if (strcmp((a), (b)) != 0) { \
+        fprintf(stderr, "FAIL %s:%d: \"%s\" != \"%s\"\n", __FILE__, __LINE__, (a), (b)); \
+        g_tests_failed++; \
+        return; \
+    } \
+} while (0)
+
+#define RUN_TEST(fn) do { \
+    int _before = g_tests_failed; \
+    g_tests_run++; \
+    fn(); \
+    if (g_tests_failed == _before) { \
+        printf("[PASS] %s\n", #fn); \
+    } \
+} while (0)
+
+/* ============================================================================
+ * Test Helpers: Base64 Encode, ZIP Builder, USTAR TAR Builder
+ * ========================================================================== */
+
+static size_t test_base64_encode(const uint8_t *in, size_t len, char *out) {
+    static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = ((uint32_t)in[i] << 16) |
+                     ((i + 1 < len) ? ((uint32_t)in[i + 1] << 8) : 0u) |
+                     ((i + 2 < len) ? (uint32_t)in[i + 2] : 0u);
+        out[o++] = tab[(v >> 18) & 0x3Fu];
+        out[o++] = tab[(v >> 12) & 0x3Fu];
+        out[o++] = (i + 1 < len) ? tab[(v >> 6) & 0x3Fu] : '=';
+        out[o++] = (i + 2 < len) ? tab[v & 0x3Fu] : '=';
+    }
+    out[o] = '\0';
+    return o;
+}
+
+static void wr_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void wr_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void append_zip_entry(wr_buf_t *zip,
+                             const char *name,
+                             const uint8_t *plain,
+                             size_t plain_len,
+                             bool use_deflate,
+                             bool use_dd,
+                             const char *pwd) {
+    uint8_t comp_buf[8192];
+    const uint8_t *payload = plain;
+    size_t payload_len = plain_len;
+
+    if (use_deflate) {
+        z_stream s;
+        memset(&s, 0, sizeof(s));
+        deflateInit2(&s, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY);
+        s.next_in = (Bytef *)plain;
+        s.avail_in = (uInt)plain_len;
+        s.next_out = comp_buf;
+        s.avail_out = (uInt)sizeof(comp_buf);
+        int zrc = deflate(&s, Z_FINISH);
+        deflateEnd(&s);
+        if (zrc != Z_STREAM_END) abort();
+        payload = comp_buf;
+        payload_len = sizeof(comp_buf) - s.avail_out;
+    }
+
+    uint32_t crc = (uint32_t)crc32(0L, plain, (uInt)plain_len);
+    bool enc = (pwd != NULL && pwd[0] != '\0');
+    uint16_t flags = (uint16_t)((enc ? 1u : 0u) | (use_dd ? 8u : 0u));
+    uint32_t total_comp = (uint32_t)(payload_len + (enc ? 12u : 0u));
+
+    uint8_t lfh[30];
+    memset(lfh, 0, sizeof(lfh));
+    wr_le32(lfh + 0, 0x04034B50u);
+    wr_le16(lfh + 4, 20);
+    wr_le16(lfh + 6, flags);
+    wr_le16(lfh + 8, use_deflate ? 8 : 0);
+    wr_le32(lfh + 14, use_dd ? 0u : crc);
+    wr_le32(lfh + 18, use_dd ? 0u : total_comp);
+    wr_le32(lfh + 22, use_dd ? 0u : (uint32_t)plain_len);
+    wr_le16(lfh + 26, (uint16_t)strlen(name));
+    wr_le16(lfh + 28, 0);
+
+    wr_buf_append(zip, lfh, sizeof(lfh));
+    wr_buf_append(zip, name, strlen(name));
+
+    if (enc) {
+        wr_zipcrypto_t zc;
+        wr_zipcrypto_init(&zc, (const uint8_t *)pwd, strlen(pwd));
+        uint8_t hdr12[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, (uint8_t)(crc >> 24) };
+        for (int i = 0; i < 12; ++i) {
+            uint8_t c = wr_zipcrypto_encrypt_byte(&zc, hdr12[i]);
+            wr_buf_append(zip, &c, 1);
+        }
+        for (size_t i = 0; i < payload_len; ++i) {
+            uint8_t c = wr_zipcrypto_encrypt_byte(&zc, payload[i]);
+            wr_buf_append(zip, &c, 1);
+        }
+    } else {
+        wr_buf_append(zip, payload, payload_len);
+    }
+
+    if (use_dd) {
+        uint8_t dd[16];
+        wr_le32(dd + 0, 0x08074B50u);
+        wr_le32(dd + 4, crc);
+        wr_le32(dd + 8, total_comp);
+        wr_le32(dd + 12, (uint32_t)plain_len);
+        wr_buf_append(zip, dd, sizeof(dd));
+    }
+}
+
+static void append_tar_entry(wr_buf_t *tar, const char *name, const uint8_t *data, size_t len) {
+    uint8_t hdr[512];
+    memset(hdr, 0, sizeof(hdr));
+    snprintf((char *)hdr, 100, "%s", name);
+    snprintf((char *)hdr + 100, 8, "%07o", 0644);
+    snprintf((char *)hdr + 124, 12, "%011lo", (unsigned long)len);
+    hdr[156] = '0';
+    memcpy(hdr + 257, "ustar", 6);
+    memset(hdr + 148, ' ', 8);
+    unsigned sum = 0;
+    for (int i = 0; i < 512; ++i) sum += hdr[i];
+    snprintf((char *)hdr + 148, 8, "%06o", sum);
+
+    wr_buf_append(tar, hdr, 512);
+    wr_buf_append(tar, data, len);
+    size_t pad = (512 - (len % 512)) % 512;
+    if (pad > 0) {
+        uint8_t zeros[512];
+        memset(zeros, 0, pad);
+        wr_buf_append(tar, zeros, pad);
+    }
+}
+
+/* ============================================================================
+ * 1. SHA-256 & Anti-Replay Signature Tests
+ * ========================================================================== */
+
+static void test_sha256_and_anti_replay(void) {
+    uint8_t digest[32];
+    char hex[65];
+
+    /* FIPS 180-4 vector: "" */
+    wr_sha256((const uint8_t *)"", 0, digest);
+    wr_hex_lower(digest, 32, hex);
+    ASSERT_EQ_STR(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+
+    /* FIPS 180-4 vector: "abc" */
+    wr_sha256((const uint8_t *)"abc", 3, digest);
+    wr_hex_lower(digest, 32, hex);
+    ASSERT_EQ_STR(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    /* FIPS 180-4 2-block vector */
+    const char *v2 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    wr_sha256((const uint8_t *)v2, strlen(v2), digest);
+    wr_hex_lower(digest, 32, hex);
+    ASSERT_EQ_STR(hex, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+
+    /* Anti-replay sig: SHA256("1700000000000" + "eink001" + "42") */
+    wr_weread_anti_replay_sig(1700000000000LL, "eink001", 42, hex);
+    const char *concat = "1700000000000eink00142";
+    char expected[65];
+    wr_sha256((const uint8_t *)concat, strlen(concat), digest);
+    wr_hex_lower(digest, 32, expected);
+    ASSERT_EQ_STR(hex, expected);
+}
+
+/* ============================================================================
+ * 2. Base64, FIPS 197 AES-128-CBC & WeRead encryptkey Derivation Tests
+ * ========================================================================== */
+
+static void test_base64_and_aes128(void) {
+    /* FIPS 197 Appendix B known-answer check via CBC with zero IV */
+    const uint8_t key[16] = {
+        0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,
+        0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c
+    };
+    const uint8_t zero_iv[16] = {0};
+    const uint8_t pt[16] = {
+        0x32,0x43,0xf6,0xa8,0x88,0x5a,0x30,0x8d,
+        0x31,0x31,0x98,0xa2,0xe0,0x37,0x07,0x34
+    };
+    const uint8_t expected_blk0[16] = {
+        0x39,0x25,0x84,0x1d,0x02,0xdc,0x09,0xfb,
+        0xdc,0x11,0x85,0x97,0x19,0x6a,0x0b,0x32
+    };
+
+    uint8_t ct[64];
+    size_t ct_len = wr_aes128_cbc_encrypt_pkcs7(key, zero_iv, pt, 16, ct, sizeof(ct));
+    ASSERT_EQ_INT(ct_len, 32);
+    ASSERT_TRUE(memcmp(ct, expected_blk0, 16) == 0);
+
+    uint8_t dec[64];
+    size_t dec_len = wr_aes128_cbc_decrypt_pkcs7(key, zero_iv, ct, ct_len, dec, sizeof(dec));
+    ASSERT_EQ_INT(dec_len, 16);
+    ASSERT_TRUE(memcmp(dec, pt, 16) == 0);
+
+    /* Corrupt padding must be rejected */
+    ct[ct_len - 1] ^= 0x01;
+    ASSERT_TRUE(wr_aes128_cbc_decrypt_pkcs7(key, zero_iv, ct, ct_len, dec, sizeof(dec)) == (size_t)-1);
+
+    /* WeRead ChapterResp.aesDecryptKey test with non-divisor vid "100861234" */
+    const char *vid = "100861234";
+    uint8_t kv[32];
+    size_t vlen = strlen(vid);
+    for (size_t i = 0; i < 32; ++i) kv[i] = (uint8_t)vid[i % vlen];
+
+    const char *secret_pwd = "wr_zip_pass_2026!";
+    ct_len = wr_aes128_cbc_encrypt_pkcs7(kv, kv + 16,
+                                         (const uint8_t *)secret_pwd, strlen(secret_pwd),
+                                         ct, sizeof(ct));
+    ASSERT_EQ_INT(ct_len, 32);
+
+    char b64[128];
+    test_base64_encode(ct, ct_len, b64);
+
+    uint8_t out_pwd[64];
+    size_t out_len = wr_weread_decrypt_header_key(vid, b64, out_pwd, sizeof(out_pwd));
+    ASSERT_EQ_INT(out_len, strlen(secret_pwd));
+    ASSERT_EQ_STR((const char *)out_pwd, secret_pwd);
+}
+
+/* ============================================================================
+ * 3. JSON Parser Tests
+ * ========================================================================== */
+
+typedef struct {
+    int sum;
+    int count;
+} arr_sum_ctx_t;
+
+static bool on_num_elem(const wr_json_val_t *elem, size_t idx, void *ctx) {
+    (void)idx;
+    arr_sum_ctx_t *s = (arr_sum_ctx_t *)ctx;
+    int32_t v = 0;
+    if (!wr_json_get_i32(elem, &v)) return false;
+    s->sum += v;
+    s->count++;
+    return true;
+}
+
+static void test_json_parser(void) {
+    const char *sample =
+        "{"
+        "  \"vid\": 12345678,"
+        "  \"title\": \"\\u4E09\\u4F53 \\uD83D\\uDE00\","
+        "  \"paid\": true,"
+        "  \"neg\": -2063,"
+        "  \"nums\": [10, 20, 30],"
+        "  \"nested\": {\"bookVersion\": \"998877\"}"
+        "}";
+
+    wr_json_val_t root, v, nested;
+    ASSERT_TRUE(wr_json_parse_root(sample, strlen(sample), &root));
+    ASSERT_EQ_INT(root.type, WR_JSON_OBJECT);
+
+    char buf[64];
+    ASSERT_TRUE(wr_json_obj_get(&root, "vid", &v));
+    ASSERT_TRUE(wr_json_get_str(&v, buf, sizeof(buf)));
+    ASSERT_EQ_STR(buf, "12345678");
+
+    ASSERT_TRUE(wr_json_obj_get(&root, "title", &v));
+    ASSERT_TRUE(wr_json_get_str(&v, buf, sizeof(buf)));
+    ASSERT_EQ_STR(buf, "\xE4\xB8\x89\xE4\xBD\x93 \xF0\x9F\x98\x80"); /* 三体 😀 */
+
+    bool paid = false;
+    ASSERT_TRUE(wr_json_obj_get(&root, "paid", &v));
+    ASSERT_TRUE(wr_json_get_bool(&v, &paid));
+    ASSERT_TRUE(paid);
+
+    int32_t neg = 0;
+    ASSERT_TRUE(wr_json_obj_get(&root, "neg", &v));
+    ASSERT_TRUE(wr_json_get_i32(&v, &neg));
+    ASSERT_EQ_INT(neg, -2063);
+
+    ASSERT_TRUE(wr_json_obj_get(&root, "nested", &nested));
+    int32_t bver = 0;
+    ASSERT_TRUE(wr_json_obj_get(&nested, "bookVersion", &v));
+    ASSERT_TRUE(wr_json_get_i32(&v, &bver));
+    ASSERT_EQ_INT(bver, 998877);
+
+    arr_sum_ctx_t sum_ctx = {0, 0};
+    ASSERT_TRUE(wr_json_obj_get(&root, "nums", &v));
+    ASSERT_TRUE(wr_json_array_foreach(&v, on_num_elem, &sum_ctx));
+    ASSERT_EQ_INT(sum_ctx.count, 3);
+    ASSERT_EQ_INT(sum_ctx.sum, 60);
+
+    /* Reject malformed JSON */
+    ASSERT_TRUE(!wr_json_parse_root("{\"a\":", 5, &root));
+}
+
+/* ============================================================================
+ * 4. Streaming XHTML Cleaner Tests
+ * ========================================================================== */
+
+static bool append_text_cb(const uint8_t *data, size_t len, void *ctx) {
+    wr_buf_t *b = (wr_buf_t *)ctx;
+    return wr_buf_append(b, data, len);
+}
+
+static void test_xhtml_cleaner(void) {
+    const char *html =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        "<!DOCTYPE html>"
+        "<html><head><title>Ignored Title</title>"
+        "<style>p { font-size: 16px; }</style>"
+        "<script>var x = 1 < 2;</script></head>"
+        "<body>"
+        "<!-- hidden comment -->"
+        "<h1>\xE7\xAC\xAC\xE4\xB8\x80\xE7\xAB\xA0</h1>"
+        "<p>Hello&nbsp;&amp;&nbsp;World<br/>Line&mdash;2 &#x4E2D;&#25991;</p>"
+        "</body></html>";
+
+    wr_buf_t out;
+    wr_buf_init(&out, NULL, 4096);
+
+    wr_xhtml_cleaner_t cleaner;
+    wr_xhtml_cleaner_init(&cleaner, append_text_cb, &out);
+
+    /* Feed in tiny 5-byte chunks to exercise cross-boundary state transitions */
+    size_t total = strlen(html);
+    for (size_t off = 0; off < total; off += 5) {
+        size_t chunk = (total - off < 5) ? (total - off) : 5;
+        ASSERT_TRUE(wr_xhtml_cleaner_feed(&cleaner, (const uint8_t *)(html + off), chunk));
+    }
+    ASSERT_TRUE(wr_xhtml_cleaner_finish(&cleaner));
+    wr_buf_terminate(&out);
+
+    const char *expected =
+        "\xE7\xAC\xAC\xE4\xB8\x80\xE7\xAB\xA0\n\n"
+        "Hello & World\n"
+        "Line\xE2\x80\x94""2 \xE4\xB8\xAD\xE6\x96\x87";
+    ASSERT_EQ_STR((const char *)out.data, expected);
+    wr_buf_free(&out);
+}
+
+/* ============================================================================
+ * 5. Archive Tests (ZipCrypto + DEFLATE + Data Descriptor, and USTAR TAR)
+ * ========================================================================== */
+
+typedef struct {
+    int count;
+    char last_name[64];
+    char last_content[256];
+} archive_cap_t;
+
+static bool on_test_entry(const char *name, const uint8_t *data, size_t len, void *ctx) {
+    archive_cap_t *c = (archive_cap_t *)ctx;
+    c->count++;
+    snprintf(c->last_name, sizeof(c->last_name), "%s", name);
+    size_t n = (len < sizeof(c->last_content) - 1) ? len : (sizeof(c->last_content) - 1);
+    memcpy(c->last_content, data, n);
+    c->last_content[n] = '\0';
+    return true;
+}
+
+static void test_zip_and_tar_archives(void) {
+    const char *pwd = "SecretZipPwd#42";
+    const char *info = "meta=1";
+    const char *body = "<p>Encrypted EPUB chapter payload!</p>";
+
+    /* Variant A: encrypted ZIP with explicit LFH sizes + STORED and DEFLATE */
+    wr_buf_t zip;
+    wr_buf_init(&zip, NULL, 16384);
+    append_zip_entry(&zip, "info.txt", (const uint8_t *)info, strlen(info), false, false, pwd);
+    append_zip_entry(&zip, "ch1.xhtml", (const uint8_t *)body, strlen(body), true, false, pwd);
+
+    archive_cap_t cap = {0};
+    wr_err_t rc = wr_archive_unpack_zip(NULL, zip.data, zip.len,
+                                        (const uint8_t *)pwd, strlen(pwd),
+                                        on_test_entry, &cap);
+    ASSERT_EQ_INT(rc, WR_OK);
+    ASSERT_EQ_INT(cap.count, 2);
+    ASSERT_EQ_STR(cap.last_name, "ch1.xhtml");
+    ASSERT_EQ_STR(cap.last_content, body);
+
+    /* Wrong password must fail with WR_ERR_CRYPTO */
+    memset(&cap, 0, sizeof(cap));
+    rc = wr_archive_unpack_zip(NULL, zip.data, zip.len,
+                               (const uint8_t *)"wrong_pwd", 9,
+                               on_test_entry, &cap);
+    ASSERT_EQ_INT(rc, WR_ERR_CRYPTO);
+    wr_buf_free(&zip);
+
+    /* Variant B: encrypted ZIP with bit-3 Data Descriptor (comp_size=0 in LFH) */
+    wr_buf_init(&zip, NULL, 16384);
+    append_zip_entry(&zip, "info.txt", (const uint8_t *)info, strlen(info), true, true, pwd);
+    append_zip_entry(&zip, "ch2.xhtml", (const uint8_t *)body, strlen(body), true, true, pwd);
+
+    memset(&cap, 0, sizeof(cap));
+    rc = wr_archive_unpack_zip(NULL, zip.data, zip.len,
+                               (const uint8_t *)pwd, strlen(pwd),
+                               on_test_entry, &cap);
+    ASSERT_EQ_INT(rc, WR_OK);
+    ASSERT_EQ_INT(cap.count, 2);
+    ASSERT_EQ_STR(cap.last_name, "ch2.xhtml");
+    ASSERT_EQ_STR(cap.last_content, body);
+    wr_buf_free(&zip);
+
+    /* Variant C: USTAR TAR */
+    wr_buf_t tar;
+    wr_buf_init(&tar, NULL, 8192);
+    append_tar_entry(&tar, "info.txt", (const uint8_t *)"v=1", 3);
+    append_tar_entry(&tar, "99_1.txt", (const uint8_t *)"\xEF\xBB\xBF""TXT Chapter", 14);
+    uint8_t eof_zeros[1024] = {0};
+    wr_buf_append(&tar, eof_zeros, sizeof(eof_zeros));
+
+    memset(&cap, 0, sizeof(cap));
+    rc = wr_archive_unpack_tar(tar.data, tar.len, on_test_entry, &cap);
+    ASSERT_EQ_INT(rc, WR_OK);
+    ASSERT_EQ_INT(cap.count, 2);
+    ASSERT_EQ_STR(cap.last_name, "99_1.txt");
+    wr_buf_free(&tar);
+}
+
+/* ============================================================================
+ * 6. Full End-to-End Mock HAL Client Tests
+ * ========================================================================== */
+
+typedef struct {
+    char keys[16][32];
+    char vals[16][256];
+    size_t kv_count;
+
+    int poll_step;
+    int syncbook_calls;
+    int refresh_calls;
+    int force_error_mode; /* 0=normal, 1=402, 2=499/-2063, 3=-2041, 4=-2013 */
+} mock_ctx_t;
+
+static bool mock_kv_get(void *ctx, const char *k, char *buf, size_t cap) {
+    mock_ctx_t *m = (mock_ctx_t *)ctx;
+    for (size_t i = 0; i < m->kv_count; ++i) {
+        if (strcmp(m->keys[i], k) == 0) {
+            snprintf(buf, cap, "%s", m->vals[i]);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool mock_kv_set(void *ctx, const char *k, const char *v) {
+    mock_ctx_t *m = (mock_ctx_t *)ctx;
+    for (size_t i = 0; i < m->kv_count; ++i) {
+        if (strcmp(m->keys[i], k) == 0) {
+            snprintf(m->vals[i], sizeof(m->vals[i]), "%s", v);
+            return true;
+        }
+    }
+    if (m->kv_count >= 16) return false;
+    snprintf(m->keys[m->kv_count], sizeof(m->keys[0]), "%s", k);
+    snprintf(m->vals[m->kv_count], sizeof(m->vals[0]), "%s", v);
+    m->kv_count++;
+    return true;
+}
+
+static bool mock_kv_del(void *ctx, const char *k) {
+    mock_ctx_t *m = (mock_ctx_t *)ctx;
+    for (size_t i = 0; i < m->kv_count; ++i) {
+        if (strcmp(m->keys[i], k) == 0) {
+            for (size_t j = i + 1; j < m->kv_count; ++j) {
+                memcpy(m->keys[j - 1], m->keys[j], sizeof(m->keys[0]));
+                memcpy(m->vals[j - 1], m->vals[j], sizeof(m->vals[0]));
+            }
+            m->kv_count--;
+            return true;
+        }
+    }
+    return true;
+}
+
+static int64_t mock_now_ms(void *ctx) {
+    (void)ctx;
+    return 1735000000123LL;
+}
+
+static void mock_random(void *ctx, uint8_t *out, size_t len) {
+    (void)ctx;
+    for (size_t i = 0; i < len; ++i) out[i] = (uint8_t)(0xA0u + i);
+}
+
+static const char *find_req_header(const wr_http_req_t *req, const char *name) {
+    for (size_t i = 0; i < req->header_count; ++i) {
+        if (wr_strcasecmp(req->headers[i].name, name) == 0) return req->headers[i].value;
+    }
+    return NULL;
+}
+
+static wr_err_t mock_http(void *ctx,
+                          const wr_http_req_t *req,
+                          wr_http_on_header_cb on_header,
+                          wr_http_on_body_cb on_body,
+                          void *cb_ctx,
+                          wr_http_resp_t *resp) {
+    mock_ctx_t *m = (mock_ctx_t *)ctx;
+    resp->status_code = 200;
+
+    if (strstr(req->url, "/wxticket")) {
+        const char *j = "{\"timeStamp\":\"1735000000\",\"signature\":\"sig_abc\",\"expires_in\":300}";
+        on_body((const uint8_t *)j, strlen(j), cb_ctx);
+        return WR_OK;
+    }
+    if (strstr(req->url, "open.weixin.qq.com/connect/sdk/qrconnect")) {
+        /* "PNG_QR" base64 = UE5HX1FS */
+        const char *j = "{\"errcode\":0,\"uuid\":\"wx_uuid_99\",\"qrcode\":{\"qrcodebase64\":\"UE5HX1FS\"}}";
+        on_body((const uint8_t *)j, strlen(j), cb_ctx);
+        return WR_OK;
+    }
+    if (strstr(req->url, "long.open.weixin.qq.com/connect/l/qrconnect")) {
+        const char *j = NULL;
+        if (m->poll_step == 0)      j = "{\"wx_errcode\":408,\"wx_code\":\"\"}";
+        else if (m->poll_step == 1) j = "{\"wx_errcode\":404,\"wx_code\":\"\"}";
+        else                        j = "{\"wx_errcode\":405,\"wx_code\":\"wx_auth_code_777\"}";
+        m->poll_step++;
+        on_body((const uint8_t *)j, strlen(j), cb_ctx);
+        return WR_OK;
+    }
+    if (strstr(req->url, "/login")) {
+        if (req->body && strstr((const char *)req->body, "refreshToken")) {
+            m->refresh_calls++;
+            const char *j = "{\"vid\":888001,\"accessToken\":\"tok_fresh_2\",\"refreshToken\":\"ref_2\"}";
+            on_body((const uint8_t *)j, strlen(j), cb_ctx);
+        } else {
+            const char *j = "{\"vid\":888001,\"accessToken\":\"tok_old_1\",\"refreshToken\":\"ref_1\",\"name\":\"EInkReader\"}";
+            on_body((const uint8_t *)j, strlen(j), cb_ctx);
+        }
+        return WR_OK;
+    }
+    if (strstr(req->url, "/shelf/sync?synckey=") && strstr(req->url, "onlyBookid=1")) {
+        const char *j = "{\"synckey\":101,\"bookCount\":2,\"bookIds\":[{\"bookId\":\"B001\",\"type\":0},{\"bookId\":\"B002\",\"type\":0}]}";
+        on_body((const uint8_t *)j, strlen(j), cb_ctx);
+        return WR_OK;
+    }
+    if (strstr(req->url, "/shelf/syncbook")) {
+        m->syncbook_calls++;
+        const char *tok = find_req_header(req, "accessToken");
+        if (tok && strcmp(tok, "tok_old_1") == 0) {
+            /* Simulate expired accessToken to test auto-refresh + retry */
+            resp->status_code = 401;
+            const char *j = "{\"errcode\":-2012,\"errmsg\":\"accessToken expired\"}";
+            on_body((const uint8_t *)j, strlen(j), cb_ctx);
+            return WR_OK;
+        }
+        const char *j =
+            "{"
+            "  \"books\":["
+            "    {\"bookId\":\"B001\",\"title\":\"Three Body\",\"author\":\"Liu\",\"format\":\"epub\",\"version\":123,\"chapterSize\":30,\"soldout\":0},"
+            "    {\"bookId\":\"B002\",\"title\":\"Notes\",\"author\":\"Han\",\"format\":\"txt\",\"version\":7,\"chapterSize\":5,\"soldout\":0}"
+            "  ],"
+            "  \"bookProgress\":["
+            "    {\"bookId\":\"B001\",\"progress\":45,\"chapterUid\":12,\"chapterIdx\":11,\"chapterOffset\":200}"
+            "  ]"
+            "}";
+        on_body((const uint8_t *)j, strlen(j), cb_ctx);
+        return WR_OK;
+    }
+    if (strstr(req->url, "/book/chapterInfos")) {
+        if (m->force_error_mode == 3) {
+            const char *j = "{\"errcode\":-2041,\"errmsg\":\"captcha\"}";
+            on_body((const uint8_t *)j, strlen(j), cb_ctx);
+            return WR_OK;
+        }
+        if (m->force_error_mode == 4) {
+            resp->status_code = 401;
+            const char *j = "{\"errcode\":-2013,\"errmsg\":\"refresh expired\"}";
+            on_body((const uint8_t *)j, strlen(j), cb_ctx);
+            return WR_OK;
+        }
+        const char *j =
+            "{\"data\":[{\"bookId\":\"B001\",\"synckey\":555,\"updated\":["
+            "  {\"chapterUid\":1,\"chapterIdx\":1,\"level\":1,\"wordCount\":2500,\"paid\":0,\"title\":\"Chapter 1\"},"
+            "  {\"chapterUid\":2,\"chapterIdx\":2,\"level\":1,\"wordCount\":3200,\"paid\":1,\"title\":\"Chapter 2\"}"
+            "]}]}";
+        on_body((const uint8_t *)j, strlen(j), cb_ctx);
+        return WR_OK;
+    }
+    if (strstr(req->url, "/book/chapterdownload")) {
+        if (m->force_error_mode == 1) {
+            resp->status_code = 402;
+            const char *j = "{\"errcode\":-2020,\"errmsg\":\"need pay\"}";
+            on_body((const uint8_t *)j, strlen(j), cb_ctx);
+            return WR_OK;
+        }
+        if (m->force_error_mode == 2) {
+            resp->status_code = 499;
+            const char *j = "{\"errcode\":-2063,\"errmsg\":\"version mismatch\",\"info\":{\"bookVersion\":\"987654\"}}";
+            on_body((const uint8_t *)j, strlen(j), cb_ctx);
+            return WR_OK;
+        }
+        if (strstr(req->url, "bookType=txt")) {
+            wr_buf_t tar;
+            wr_buf_init(&tar, NULL, 4096);
+            append_tar_entry(&tar, "info.txt", (const uint8_t *)"info", 4);
+            const char *txt = "\xEF\xBB\xBF""Hello TXT Reader";
+            append_tar_entry(&tar, "B002_1.txt", (const uint8_t *)txt, strlen(txt));
+            uint8_t z[1024] = {0};
+            wr_buf_append(&tar, z, sizeof(z));
+            on_body(tar.data, tar.len, cb_ctx);
+            wr_buf_free(&tar);
+            return WR_OK;
+        }
+        /* EPUB encrypted ZIP response */
+        const char *vid = "888001";
+        uint8_t kv[32];
+        for (size_t i = 0; i < 32; ++i) kv[i] = (uint8_t)vid[i % strlen(vid)];
+        const char *zpwd = "chapter_zip_key";
+        uint8_t ct[64];
+        size_t ct_len = wr_aes128_cbc_encrypt_pkcs7(kv, kv + 16,
+                                                    (const uint8_t *)zpwd, strlen(zpwd),
+                                                    ct, sizeof(ct));
+        char b64[128];
+        test_base64_encode(ct, ct_len, b64);
+        if (on_header) on_header("EncryptKey", b64, cb_ctx);
+
+        wr_buf_t zip;
+        wr_buf_init(&zip, NULL, 8192);
+        append_zip_entry(&zip, "info.txt", (const uint8_t *)"info", 4, false, false, zpwd);
+        const char *xhtml = "<html><head><style>b{}</style></head><body><h1>Title</h1><p>Body&nbsp;Text</p></body></html>";
+        append_zip_entry(&zip, "ch1.xhtml", (const uint8_t *)xhtml, strlen(xhtml), true, true, zpwd);
+        on_body(zip.data, zip.len, cb_ctx);
+        wr_buf_free(&zip);
+        return WR_OK;
+    }
+
+    resp->status_code = 404;
+    return WR_OK;
+}
+
+typedef struct {
+    wr_shelf_id_t items[8];
+    size_t count;
+} shelf_ids_cap_t;
+
+static bool cap_shelf_id(const wr_shelf_id_t *it, void *ctx) {
+    shelf_ids_cap_t *c = (shelf_ids_cap_t *)ctx;
+    if (c->count < 8) c->items[c->count++] = *it;
+    return true;
+}
+
+typedef struct {
+    wr_book_t books[8];
+    size_t count;
+} books_cap_t;
+
+static bool cap_book(const wr_book_t *b, void *ctx) {
+    books_cap_t *c = (books_cap_t *)ctx;
+    if (c->count < 8) c->books[c->count++] = *b;
+    return true;
+}
+
+typedef struct {
+    wr_chapter_t chapters[8];
+    size_t count;
+} chapters_cap_t;
+
+static bool cap_chapter(const wr_chapter_t *ch, void *ctx) {
+    chapters_cap_t *c = (chapters_cap_t *)ctx;
+    if (c->count < 8) c->chapters[c->count++] = *ch;
+    return true;
+}
+
+static void test_e2e_mock_hal(void) {
+    mock_ctx_t m;
+    memset(&m, 0, sizeof(m));
+
+    wr_hal_t hal;
+    memset(&hal, 0, sizeof(hal));
+    hal.ctx = &m;
+    hal.http_request = mock_http;
+    hal.kv_get = mock_kv_get;
+    hal.kv_set = mock_kv_set;
+    hal.kv_del = mock_kv_del;
+    hal.now_ms = mock_now_ms;
+    hal.random_bytes = mock_random;
+
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    ASSERT_TRUE(!wr_client_is_logged_in(c));
+    ASSERT_TRUE(strncmp(wr_client_device_id(c), "eink", 4) == 0);
+
+    /* 1. QR Login flow */
+    wr_qr_session_t qr;
+    ASSERT_EQ_INT(wr_auth_start_qr(c, &qr), WR_OK);
+    ASSERT_EQ_STR(qr.uuid, "wx_uuid_99");
+    ASSERT_EQ_INT(qr.qr_image_len, 6);
+    ASSERT_TRUE(memcmp(qr.qr_image, "PNG_QR", 6) == 0);
+
+    wr_qr_status_t st = WR_QR_ERROR;
+    char code[64] = {0};
+    ASSERT_EQ_INT(wr_auth_poll_qr(c, &qr, &st, code, sizeof(code)), WR_OK);
+    ASSERT_EQ_INT(st, WR_QR_WAITING);
+    ASSERT_EQ_INT(wr_auth_poll_qr(c, &qr, &st, code, sizeof(code)), WR_OK);
+    ASSERT_EQ_INT(st, WR_QR_SCANNED);
+    ASSERT_EQ_INT(wr_auth_poll_qr(c, &qr, &st, code, sizeof(code)), WR_OK);
+    ASSERT_EQ_INT(st, WR_QR_CONFIRMED);
+    ASSERT_EQ_STR(code, "wx_auth_code_777");
+    wr_qr_session_free(c, &qr);
+
+    ASSERT_EQ_INT(wr_auth_login(c, code), WR_OK);
+    ASSERT_TRUE(wr_client_is_logged_in(c));
+
+    /* Verify session reload from KV on a fresh client instance */
+    wr_client_destroy(c);
+    c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(wr_client_is_logged_in(c));
+    wr_session_t sess;
+    wr_client_get_session(c, &sess);
+    ASSERT_EQ_STR(sess.vid, "888001");
+    ASSERT_EQ_STR(sess.user_name, "EInkReader");
+
+    /* 2. Two-stage shelf sync + auto token refresh on 401/-2012 */
+    shelf_ids_cap_t id_cap = {0};
+    int64_t sk = 0;
+    int32_t bcnt = 0;
+    ASSERT_EQ_INT(wr_shelf_sync_ids(c, 0, cap_shelf_id, &id_cap, &sk, &bcnt), WR_OK);
+    ASSERT_EQ_INT(sk, 101);
+    ASSERT_EQ_INT(bcnt, 2);
+    ASSERT_EQ_INT(id_cap.count, 2);
+
+    const char *req_ids[2] = { id_cap.items[0].book_id, id_cap.items[1].book_id };
+    books_cap_t bcap = {0};
+    ASSERT_EQ_INT(wr_shelf_fetch_books(c, req_ids, 2, cap_book, &bcap), WR_OK);
+    ASSERT_EQ_INT(m.refresh_calls, 1);
+    ASSERT_EQ_INT(m.syncbook_calls, 2);
+    ASSERT_EQ_INT(bcap.count, 2);
+    ASSERT_EQ_STR(bcap.books[0].title, "Three Body");
+    ASSERT_EQ_INT(bcap.books[0].format, WR_FORMAT_EPUB);
+    ASSERT_EQ_INT(bcap.books[0].progress_percent, 45);
+    ASSERT_EQ_INT(bcap.books[0].progress_chapter_uid, 12);
+    ASSERT_EQ_INT(bcap.books[1].format, WR_FORMAT_TXT);
+
+    /* 3. Chapters */
+    chapters_cap_t ccap = {0};
+    int64_t ch_sk = 0;
+    ASSERT_EQ_INT(wr_book_get_chapters(c, "B001", 0, cap_chapter, &ccap, &ch_sk), WR_OK);
+    ASSERT_EQ_INT(ch_sk, 555);
+    ASSERT_EQ_INT(ccap.count, 2);
+    ASSERT_EQ_STR(ccap.chapters[0].title, "Chapter 1");
+    ASSERT_TRUE(!ccap.chapters[0].paid);
+    ASSERT_TRUE(ccap.chapters[1].paid);
+
+    /* 4. Encrypted EPUB chapter download -> cleaned plain text */
+    wr_buf_t out;
+    wr_buf_init(&out, NULL, 4096);
+    wr_download_opts_t opts = { false, true, false };
+    ASSERT_EQ_INT(wr_book_download_chapter(c, &bcap.books[0], 1, &opts, append_text_cb, &out), WR_OK);
+    wr_buf_terminate(&out);
+    ASSERT_EQ_STR((const char *)out.data, "Title\n\nBody Text");
+    wr_buf_free(&out);
+
+    /* 5. TXT chapter download -> USTAR + BOM stripped */
+    wr_buf_init(&out, NULL, 4096);
+    ASSERT_EQ_INT(wr_book_download_chapter(c, &bcap.books[1], 1, &opts, append_text_cb, &out), WR_OK);
+    wr_buf_terminate(&out);
+    ASSERT_EQ_STR((const char *)out.data, "Hello TXT Reader");
+    wr_buf_free(&out);
+
+    /* 6. Error mapping checks */
+    wr_buf_init(&out, NULL, 4096);
+    m.force_error_mode = 1; /* HTTP 402 */
+    ASSERT_EQ_INT(wr_book_download_chapter(c, &bcap.books[0], 2, &opts, append_text_cb, &out), WR_ERR_NEED_PAY);
+
+    m.force_error_mode = 2; /* HTTP 499 + -2063 */
+    ASSERT_EQ_INT(wr_book_download_chapter(c, &bcap.books[0], 1, &opts, append_text_cb, &out), WR_ERR_BOOK_VERSION);
+    wr_error_detail_t ed;
+    wr_client_last_error(c, &ed);
+    ASSERT_EQ_INT(ed.http_status, 499);
+    ASSERT_EQ_INT(ed.server_errcode, -2063);
+    ASSERT_EQ_INT(ed.new_book_version, 987654);
+
+    m.force_error_mode = 3; /* -2041 captcha */
+    ASSERT_EQ_INT(wr_book_get_chapters(c, "B001", 0, cap_chapter, &ccap, &ch_sk), WR_ERR_CAPTCHA_REQUIRED);
+
+    m.force_error_mode = 4; /* -2013 refresh expired -> triggers local logout */
+    ASSERT_EQ_INT(wr_book_get_chapters(c, "B001", 0, cap_chapter, &ccap, &ch_sk), WR_ERR_AUTH_EXPIRED);
+    ASSERT_TRUE(!wr_client_is_logged_in(c));
+
+    wr_buf_free(&out);
+    wr_client_destroy(c);
+}
+
+int main(void) {
+    RUN_TEST(test_sha256_and_anti_replay);
+    RUN_TEST(test_base64_and_aes128);
+    RUN_TEST(test_json_parser);
+    RUN_TEST(test_xhtml_cleaner);
+    RUN_TEST(test_zip_and_tar_archives);
+    RUN_TEST(test_e2e_mock_hal);
+
+    printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
+    return (g_tests_failed == 0) ? 0 : 1;
+}

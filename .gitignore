@@ -1,0 +1,15 @@
+# macOS
+.DS_Store
+
+# Local reference files
+/weread_java/
+
+# CMake build output
+/libweread/build/
+/libweread/cmake-build-*/
+
+# Local sessions and login QR codes
+.weread_cli_kv
+.weread_cli_kv.tmp
+weread_qr.png
+qr.png
