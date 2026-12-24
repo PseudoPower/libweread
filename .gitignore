@@ -13,3 +13,7 @@
 .weread_cli_kv.tmp
 weread_qr.png
 qr.png
+
+# Local Go server and build cache
+/.build/
+/.weread-web/

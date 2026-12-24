@@ -1,4 +1,8 @@
+#define _DARWIN_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#include <unistd.h>
 #include "wr_internal.h"
+#include "epub/zip.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -539,8 +543,8 @@ static wr_err_t mock_http(void *ctx,
         return WR_OK;
     }
     if (strstr(req->url, "open.weixin.qq.com/connect/sdk/qrconnect")) {
-        /* "PNG_QR" base64 = UE5HX1FS */
-        const char *j = "{\"errcode\":0,\"uuid\":\"wx_uuid_99\",\"qrcode\":{\"qrcodebase64\":\"UE5HX1FS\"}}";
+        /* The service JSON-escapes slashes inside qrcodebase64. */
+        const char *j = "{\"errcode\":0,\"uuid\":\"wx_uuid_99\",\"qrcode\":{\"qrcodebase64\":\"UE5HX1FS\\r\\n\\/\\/\\/\\/\"}}";
         on_body((const uint8_t *)j, strlen(j), cb_ctx);
         return WR_OK;
     }
@@ -554,7 +558,14 @@ static wr_err_t mock_http(void *ctx,
         return WR_OK;
     }
     if (strstr(req->url, "/login")) {
-        if (req->body && strstr((const char *)req->body, "refreshToken")) {
+        wr_json_val_t login, field;
+        char name[64];
+        if (!wr_json_parse_root((const char *)req->body, req->body_len, &login) ||
+            !wr_json_obj_get(&login, "deviceName", &field) ||
+            !wr_json_get_str(&field, name, sizeof(name)) || strcmp(name, "eink") != 0) {
+            return WR_ERR_JSON;
+        }
+        if (wr_json_obj_get(&login, "refreshToken", &field)) {
             m->refresh_calls++;
             const char *j = "{\"vid\":888001,\"accessToken\":\"tok_fresh_2\",\"refreshToken\":\"ref_2\"}";
             on_body((const uint8_t *)j, strlen(j), cb_ctx);
@@ -720,8 +731,8 @@ static void test_e2e_mock_hal(void) {
     wr_qr_session_t qr;
     ASSERT_EQ_INT(wr_auth_start_qr(c, &qr), WR_OK);
     ASSERT_EQ_STR(qr.uuid, "wx_uuid_99");
-    ASSERT_EQ_INT(qr.qr_image_len, 6);
-    ASSERT_TRUE(memcmp(qr.qr_image, "PNG_QR", 6) == 0);
+    ASSERT_EQ_INT(qr.qr_image_len, 9);
+    ASSERT_TRUE(memcmp(qr.qr_image, "PNG_QR\xff\xff\xff", 9) == 0);
 
     wr_qr_status_t st = WR_QR_ERROR;
     char code[64] = {0};
@@ -813,8 +824,287 @@ static void test_e2e_mock_hal(void) {
     ASSERT_EQ_INT(wr_book_get_chapters(c, "B001", 0, cap_chapter, &ccap, &ch_sk), WR_ERR_AUTH_EXPIRED);
     ASSERT_TRUE(!wr_client_is_logged_in(c));
 
+    ASSERT_EQ_INT(wr_book_get_chapters(c, "B001", 0, NULL, NULL, NULL), WR_ERR_NOT_LOGGED_IN);
+    wr_client_last_error(c, &ed);
+    ASSERT_EQ_INT(ed.http_status, 0);
+    ASSERT_EQ_INT(ed.server_errcode, 0);
+
+    /* Exhaust mock KV and check that a failed save does not create a session. */
+    m.kv_count = 16;
+    memset(m.keys, 0, sizeof(m.keys));
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_ERR_STORAGE);
+    ASSERT_TRUE(!wr_client_is_logged_in(c));
     wr_buf_free(&out);
     wr_client_destroy(c);
+}
+
+typedef struct {
+    unsigned gets;
+    bool valid_request;
+    bool authenticated_tar;
+    bool redirected_without_session;
+} image_mock_t;
+
+static const uint8_t sample_png[] = {
+    137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,
+    8,4,0,0,0,181,28,12,2,0,0,0,11,73,68,65,84,120,218,99,100,248,
+    15,0,1,5,1,1,39,24,227,102,0,0,0,0,73,69,78,68,174,66,96,130
+};
+
+static wr_err_t image_http(void *ctx, const wr_http_req_t *req, wr_http_on_header_cb header,
+                           wr_http_on_body_cb body, void *user, wr_http_resp_t *resp) {
+    image_mock_t *m = ctx;
+    m->gets++;
+    if (!strcmp(req->url, "https://res.weread.qq.com/wrco/pack")) {
+        bool token = false, vid = false;
+        for (size_t i = 0; i < req->header_count; ++i) {
+            const wr_http_header_t *h = &req->headers[i];
+            if (!strcmp(h->name, "accessToken") && !strcmp(h->value, "private")) token = true;
+            if (!strcmp(h->name, "vid") && !strcmp(h->value, "reader1")) vid = true;
+        }
+        m->authenticated_tar = req->no_redirect && token && vid;
+        resp->status_code = 302;
+        header("Location", "https://res.weread.qq.com/wrco/signed", user);
+        return WR_OK;
+    }
+    if (!strcmp(req->url, "https://res.weread.qq.com/wrco/signed")) {
+        m->redirected_without_session = req->no_redirect && !req->header_count;
+        resp->status_code = 302;
+        header("Location", "https://res.weread.qq.com@localhost/blocked", user);
+        return WR_OK;
+    }
+    if (!strcmp(req->url, "https://res.weread.qq.com/wrepub/photo") && !req->header_count) {
+        resp->status_code = 302;
+        header("location", "https://wrco-40036.sh.gfp.tencent-cloud.com/fixture", user);
+        return WR_OK;
+    }
+    m->valid_request = req->method == WR_HTTP_GET && req->no_redirect &&
+                       !req->header_count && !req->body_len &&
+                       (!strcmp(req->url, "https://static.reader.qq.com/cover/1") ||
+                        !strcmp(req->url, "https://wrco-40036.sh.gfp.tencent-cloud.com/fixture"));
+    resp->status_code = 200;
+    for (size_t i = 0; i < sizeof(sample_png); i++)
+        if (!body(sample_png + i, 1, user)) return WR_ERR_ABORTED;
+    return WR_OK;
+}
+
+static bool cancel_data(const uint8_t *data, size_t n, void *ctx) {
+    (void)data; (void)n; (void)ctx;
+    return false;
+}
+
+static bool image_result(const wr_image_ref_t *image, void *ctx) {
+    if (image->source != WR_IMAGE_REMOTE) return false;
+    strcpy(ctx, image->key);
+    return true;
+}
+
+typedef struct {
+    wr_element_type_t types[16];
+    size_t count;
+    size_t text_bytes;
+    char note[64];
+    bool stop;
+} element_capture_t;
+
+static bool record_element(const wr_element_t *e, void *ctx) {
+    element_capture_t *capture = ctx;
+    if (capture->count >= sizeof(capture->types) / sizeof(capture->types[0])) return false;
+    capture->types[capture->count++] = e->type;
+    if (e->type == WR_ELEMENT_TEXT) capture->text_bytes += e->length;
+    if (e->type == WR_ELEMENT_FOOTNOTE) {
+        snprintf(capture->note, sizeof(capture->note), "%s", e->note);
+        if (capture->stop) return false;
+    }
+    return true;
+}
+
+static void test_element_stream(void) {
+    image_mock_t mock = {0};
+    wr_hal_t hal = {.ctx=&mock, .http_request=image_http, .now_ms=mock_now_ms, .random_bytes=mock_random};
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c);
+    wr_book_t book = {.book_id="note"};
+    wr_chapter_t chapter = {.chapter_uid=1};
+    element_capture_t capture = {0};
+    wr_reader_t reader = {.ctx=&capture};
+    const char *doc = "<p>纸<img class='x qqreader-footnote' alt='A &amp; &#x6ce8; > B'/>上<br/>字</p>";
+    wr_image_reader_t *r = wr_images_new(c, &book, &chapter, NULL, &reader);
+    ASSERT_TRUE(r);
+    wr_images_set_element_cb(r, record_element);
+    for (size_t i = 0; doc[i]; ++i)
+        ASSERT_TRUE(wr_images_document(r, "a.xhtml", (const uint8_t *)doc + i, 1));
+    ASSERT_TRUE(wr_images_document(r, "a.xhtml", NULL, 0));
+    const wr_element_type_t sequence[] = {
+        WR_ELEMENT_PARAGRAPH_BEGIN, WR_ELEMENT_TEXT, WR_ELEMENT_FOOTNOTE,
+        WR_ELEMENT_TEXT, WR_ELEMENT_LINE_BREAK, WR_ELEMENT_TEXT, WR_ELEMENT_PARAGRAPH_END
+    };
+    ASSERT_EQ_INT(capture.count, sizeof(sequence) / sizeof(sequence[0]));
+    ASSERT_TRUE(!memcmp(capture.types, sequence, sizeof(sequence)));
+    ASSERT_EQ_INT(capture.text_bytes, strlen("纸上字"));
+    ASSERT_EQ_STR(capture.note, "A & 注 > B");
+    ASSERT_TRUE(wr_images_finish(r));
+    ASSERT_EQ_INT(mock.gets, 0);
+    wr_images_free(r);
+
+    capture = (element_capture_t){.stop = true};
+    r = wr_images_new(c, &book, &chapter, NULL, &reader);
+    ASSERT_TRUE(r);
+    wr_images_set_element_cb(r, record_element);
+    ASSERT_TRUE(!wr_images_document(r, "a.xhtml", (const uint8_t *)doc, strlen(doc)));
+    ASSERT_EQ_INT(capture.count, 3);
+    ASSERT_EQ_INT(capture.types[2], WR_ELEMENT_FOOTNOTE);
+    wr_images_free(r);
+    wr_client_destroy(c);
+}
+
+static void test_image_cache(void) {
+    image_mock_t mock = {0};
+    wr_hal_t hal = {.ctx=&mock, .http_request=image_http, .now_ms=mock_now_ms, .random_bytes=mock_random};
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    char root[] = "./image-test-XXXXXX";
+    ASSERT_TRUE(c && mkdtemp(root));
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+    wr_session_t session = {.vid="reader1", .access_token="private"};
+    wr_book_t book = {.book_id="book1", .cover="http://wfqqreader.3g.qq.com/cover/1"};
+    char key[WR_IMAGE_KEY_LEN], path[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_book_cover(c, &book, key), WR_ERR_NOT_LOGGED_IN);
+    ASSERT_EQ_INT(wr_client_set_session(c, &session), WR_OK);
+    ASSERT_EQ_INT(wr_book_cover(c, &book, key), WR_OK);
+    ASSERT_TRUE(mock.valid_request);
+    ASSERT_EQ_INT(wr_book_cover(c, &book, key), WR_OK);
+    ASSERT_EQ_INT(mock.gets, 1);
+    wr_buf_t bytes;
+    wr_buf_init(&bytes, NULL, 1024);
+    ASSERT_EQ_INT(wr_image_read(c, key, cancel_data, NULL), WR_ERR_ABORTED);
+    ASSERT_EQ_INT(wr_image_read(c, key, append_text_cb, &bytes), WR_OK);
+    ASSERT_EQ_INT(bytes.len, sizeof(sample_png));
+    ASSERT_TRUE(!memcmp(bytes.data, sample_png, bytes.len));
+    wr_buf_free(&bytes);
+    ASSERT_TRUE(wr_cache_path(c, key, "img", path));
+    wr_chapter_t chapter = {.chapter_uid = 3, .tar="https://res.weread.qq.com/wrco/pack"};
+    char inline_key[WR_IMAGE_KEY_LEN] = {0}, inline_path[WR_PATH_CAP];
+    wr_reader_t reader = {.on_image = image_result, .ctx = inline_key};
+    wr_image_reader_t *images = wr_images_new(c, &book, &chapter, NULL, &reader);
+    ASSERT_TRUE(images);
+    const char *doc = "<img src='https://res.weread.qq.com/wrepub/photo'/>";
+    for (size_t i = 0; doc[i]; ++i)
+        ASSERT_TRUE(wr_images_document(images, "doc.xhtml", (const uint8_t *)doc + i, 1));
+    ASSERT_TRUE(wr_images_document(images, "doc.xhtml", NULL, 0));
+    ASSERT_TRUE(wr_images_finish(images));
+    ASSERT_TRUE(mock.authenticated_tar && mock.redirected_without_session && mock.valid_request);
+    ASSERT_EQ_INT(mock.gets, 5);
+    ASSERT_TRUE(wr_cache_path(c, inline_key, "img", inline_path));
+    ASSERT_EQ_INT(remove(inline_path), 0);
+    wr_images_free(images);
+    strcpy(session.vid, "reader2");
+    ASSERT_EQ_INT(wr_client_set_session(c, &session), WR_OK);
+    ASSERT_EQ_INT(wr_image_read(c, key, cancel_data, NULL), WR_ERR_STORAGE);
+    ASSERT_EQ_INT(wr_image_read(c, "../private", cancel_data, NULL), WR_ERR_INVALID_ARG);
+    strcpy(book.cover, "https://static.reader.qq.com@localhost/1");
+    ASSERT_EQ_INT(wr_book_cover(c, &book, key), WR_ERR_INVALID_ARG);
+    ASSERT_EQ_INT(mock.gets, 5);
+    char other[WR_PATH_CAP];
+    ASSERT_TRUE(wr_cache_path(c, key, "img", other));
+    ASSERT_TRUE(strcmp(path, other));
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(remove(path), 0);
+    *strrchr(path, '/') = 0;
+    *strrchr(other, '/') = 0;
+    ASSERT_EQ_INT(rmdir(path), 0);
+    ASSERT_EQ_INT(rmdir(other), 0);
+    ASSERT_EQ_INT(rmdir(root), 0);
+}
+
+static bool no_picture(const wr_image_ref_t *image, void *ctx) {
+    (void)image; (void)ctx;
+    return false;
+}
+
+static bool no_note(const wr_element_t *e, void *ctx) {
+    (void)ctx;
+    return e->type != WR_ELEMENT_FOOTNOTE;
+}
+
+static void test_epub_file(void) {
+    mock_ctx_t mock = {0};
+    wr_hal_t hal = {.ctx=&mock, .http_request=mock_http, .now_ms=mock_now_ms, .random_bytes=mock_random};
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    char root[] = "./epub-test-XXXXXX";
+    ASSERT_TRUE(c && mkdtemp(root));
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+    wr_session_t user = {.vid="reader", .access_token="test"};
+    ASSERT_EQ_INT(wr_client_set_session(c, &user), WR_OK);
+    wr_book_t b = {.format=WR_FORMAT_TXT, .book_id="B002", .version=1, .title="A & B"};
+    wr_chapter_t ch = {.chapter_uid=7, .title="一 < 二 \"三\""};
+    wr_epub_writer_t *w = NULL;
+    ASSERT_EQ_INT(wr_epub_begin(c, &b, 2, &w), WR_OK);
+    ASSERT_EQ_INT(wr_epub_add(w, &ch), WR_OK);
+    ch.chapter_uid = 4;
+    ASSERT_EQ_INT(wr_epub_add(w, &ch), WR_OK);
+    ASSERT_EQ_INT(wr_epub_finish(w), WR_OK);
+    chapters_cap_t list = {0};
+    ASSERT_EQ_INT(wr_epub_catalog(c, &b, cap_chapter, &list), WR_OK);
+    ASSERT_EQ_INT(list.count, 2);
+    ASSERT_EQ_INT(list.chapters[0].chapter_uid, 7);
+    ASSERT_EQ_INT(list.chapters[1].chapter_uid, 4);
+    ASSERT_EQ_STR(list.chapters[0].title, ch.title);
+    wr_buf_t text;
+    wr_buf_init(&text, NULL, 256);
+    wr_reader_t reader = {.on_text=append_text_cb, .on_image=no_picture, .ctx=&text};
+    ASSERT_EQ_INT(wr_epub_read_chapter(c, &b, 4, &reader, no_note), WR_OK);
+    ASSERT_TRUE(wr_buf_terminate(&text));
+    ASSERT_EQ_STR((char *)text.data, "Hello TXT Reader");
+    wr_buf_free(&text);
+    ASSERT_EQ_INT(wr_epub_read_index(c, &b, cancel_data, NULL), WR_ERR_ABORTED);
+    ASSERT_EQ_INT(wr_epub_read_image(c, &b, "../other.jpg", cancel_data, NULL), WR_ERR_INVALID_ARG);
+    char path[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_epub_path(c, &b, path, sizeof(path)), WR_OK);
+
+    uint32_t size = 0, crc = 0, old_size, old_crc;
+    char chapter_path[WR_PATH_CAP];
+    ASSERT_EQ_INT(ep_path(c, &b, 4, chapter_path), WR_OK);
+    ASSERT_EQ_INT(wr_offline_save(c, &b, &ch), WR_OK);
+    ASSERT_EQ_INT(wr_offline_stat(c, &b, 4, &old_size, &old_crc), WR_OK);
+    ASSERT_TRUE(old_size > 0 && old_crc != 0);
+    ASSERT_EQ_INT(wr_offline_stat(c, &b, -1, &size, &crc), WR_ERR_INVALID_ARG);
+    ASSERT_EQ_INT(wr_offline_read_image(c, &b, 4, "../other.jpg", cancel_data, NULL), WR_ERR_INVALID_ARG);
+    wr_buf_init(&text, NULL, 256);
+    ASSERT_EQ_INT(wr_offline_read_chapter(c, &b, 4, &reader, no_note), WR_OK);
+    ASSERT_TRUE(wr_buf_terminate(&text));
+    ASSERT_EQ_STR((char *)text.data, "Hello TXT Reader");
+    wr_buf_free(&text);
+    mock.force_error_mode = 1;
+    ASSERT_EQ_INT(wr_offline_save(c, &b, &ch), WR_ERR_NEED_PAY);
+    ASSERT_EQ_INT(wr_offline_stat(c, &b, 4, &size, &crc), WR_OK);
+    ASSERT_TRUE(old_size == size && old_crc == crc);
+    mock.force_error_mode = 0;
+    wr_client_logout_local(c);
+    ASSERT_EQ_INT(wr_offline_stat(c, &b, 4, &size, &crc), WR_ERR_NOT_LOGGED_IN);
+    wr_session_t other = {.vid="other", .access_token="test"};
+    ASSERT_EQ_INT(wr_client_set_session(c, &other), WR_OK);
+    ASSERT_EQ_INT(wr_offline_stat(c, &b, 4, &size, &crc), WR_ERR_STORAGE);
+    char other_path[WR_PATH_CAP];
+    ASSERT_EQ_INT(ep_path(c, &b, 4, other_path), WR_OK);
+    *strrchr(other_path, '/') = 0;
+    ASSERT_EQ_INT(rmdir(other_path), 0);
+    ASSERT_EQ_INT(wr_client_set_session(c, &user), WR_OK);
+    b.format = WR_FORMAT_EPUB;
+    ASSERT_EQ_INT(wr_offline_save(c, &b, &ch), WR_ERR_CRYPTO);
+    ASSERT_EQ_INT(wr_offline_stat(c, &b, 4, &size, &crc), WR_ERR_STORAGE);
+    ASSERT_EQ_INT(remove(chapter_path), 0);
+    ASSERT_EQ_INT(wr_epub_begin(c, &b, 1, &w), WR_OK);
+    ASSERT_EQ_INT(wr_epub_add(w, &ch), WR_ERR_CRYPTO);
+    wr_epub_abort(w);
+    mock.force_error_mode = 1;
+    ASSERT_EQ_INT(wr_epub_begin(c, &b, 1, &w), WR_OK);
+    ASSERT_EQ_INT(wr_epub_add(w, &ch), WR_ERR_NEED_PAY);
+    ASSERT_EQ_INT(wr_epub_finish(w), WR_ERR_NEED_PAY);
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(remove(path), 0);
+    *strrchr(path, '/') = 0;
+    ASSERT_EQ_INT(rmdir(path), 0);
+    ASSERT_EQ_INT(rmdir(root), 0);
 }
 
 int main(void) {
@@ -824,6 +1114,9 @@ int main(void) {
     RUN_TEST(test_xhtml_cleaner);
     RUN_TEST(test_zip_and_tar_archives);
     RUN_TEST(test_e2e_mock_hal);
+    RUN_TEST(test_image_cache);
+    RUN_TEST(test_element_stream);
+    RUN_TEST(test_epub_file);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? 0 : 1;

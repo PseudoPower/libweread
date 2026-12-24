@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>WeRead · 本地阅读器</title>
+  <link rel="icon" href="/assets/icon.svg">
+  <link rel="stylesheet" href="/reader/style.css">
+  <script type="module" src="/reader/app.js"></script>
+</head>
+<body>
+<div id="workspace">
+  <aside id="rail">
+    <header class="brand"><img width="32" height="32" src="/assets/icon.svg" alt="">WeRead
+      <button class="icon end" id="collapse" title="收起侧栏" data-i="panel"></button>
+    </header>
+    <nav class="tabs">
+      <button id="shelfTab" class="selected"><i data-i="library"></i>书架</button>
+      <button id="tocTab"><i data-i="list"></i>目录</button>
+    </nav>
+    <div class="search"><i data-i="search"></i><input id="search" type="search" placeholder="搜索书名或作者" aria-label="搜索书名或作者"></div>
+    <div class="row summary">
+      <span id="count">正在加载书架…</span>
+      <button class="icon end" data-i="refresh" id="refresh" title="刷新书架"></button>
+    </div>
+    <div id="items"></div>
+    <footer id="account">
+      <span class="avatar"><i data-i="person"></i></span>
+      <div><b id="user">本地阅读器</b><small id="mode"></small></div>
+      <button class="minor end" id="accountAction" hidden>扫码登录</button>
+    </footer>
+  </aside>
+  <button id="overlay" aria-label="收起侧栏"></button>
+  <main>
+    <header class="toolbar">
+      <button id="expand" class="icon" data-i="panel" title="打开侧栏"></button>
+      <button id="crumb" title="查看目录"><span id="bookTitle">WeRead</span><i data-i="right"></i><span id="chapterLabel"></span></button>
+      <div class="row end actions">
+        <div class="segment">
+          <button id="reading" class="selected" title="阅读正文">正文</button>
+          <button id="source" title="查看 XHTML 源码">源码</button>
+        </div>
+        <button class="icon type" id="type" title="阅读设置">Aa</button>
+        <button class="icon" id="theme" title="切换夜间模式" data-i="moon"></button>
+        <button id="archive" title="整书下载" aria-controls="downloads" aria-expanded="false" hidden>
+          <i data-i="download"></i><span id="archiveLabel">整书下载</span>
+        </button>
+        <span class="split"></span>
+        <button id="inspect" title="调试面板"><i data-i="terminal"></i><span>调试面板</span></button>
+      </div>
+      <section id="downloads" hidden aria-label="下载管理">
+        <div class="row"><b id="downloadTitle"></b><span class="end" id="downloadType"></span></div>
+        <div id="cacheSection">
+          <div class="row"><strong>按章缓存</strong><span id="cacheCount" class="end"></span></div>
+          <p id="cacheInfo" role="status"></p>
+          <div class="row">
+            <button class="minor" id="oneChapter">缓存本章</button>
+            <button id="cacheStart">开始缓存</button>
+          </div>
+        </div>
+        <strong id="epubTitle">完整 EPUB</strong>
+        <p id="downloadInfo" role="status"></p>
+        <progress id="downloadProgress" hidden aria-label="整书下载进度"></progress>
+        <div class="row">
+          <button id="downloadStart">开始下载</button>
+          <a id="saveEPUB" hidden download>另存 EPUB</a>
+          <button class="minor" id="downloadCancel" hidden>取消下载</button>
+        </div>
+        <div class="row network"><span id="networkState"></span><button id="toggleNetwork" class="minor end">模拟断网</button></div>
+      </section>
+      <section id="settings" hidden>
+        <div class="row">字号 <button class="end" id="smaller" aria-label="减小字号">−</button><output id="size"></output><button id="bigger" aria-label="增大字号">+</button></div>
+        <div class="row">字体 <button class="end" id="song">宋体</button><button id="sans">黑体</button></div>
+        <div class="row">行距 <button class="end" id="tight">紧凑</button><button id="wide">宽松</button></div>
+        <div class="row" role="group" aria-label="正文插图">插图
+          <button class="end" data-images="all">全部</button>
+          <button data-images="inline">仅行内</button>
+          <button data-images="none">无图</button>
+        </div>
+        <div class="row">纸张 <button id="paper" class="end">暖白</button><button id="white">纯白</button><button id="night">夜间</button></div>
+      </section>
+    </header>
+    <div id="viewport" tabindex="0">
+      <article hidden>
+        <div id="heading">
+          <div class="kicker" id="ordinal"></div>
+          <h1></h1>
+          <div id="details"></div>
+        </div>
+        <div id="text"></div>
+        <pre id="raw" hidden></pre>
+      </article>
+      <div id="message" role="status">正在连接本地服务…</div>
+    </div>
+    <footer class="pager">
+      <button id="prev" disabled><i data-i="left"></i>上一章</button>
+      <div class="row track"><input id="progress" type="range" min="0" max="100" value="0" aria-label="章节阅读进度"><output id="percent">0%</output></div>
+      <button id="next" disabled>下一章<i data-i="right"></i></button>
+    </footer>
+  </main>
+  <aside id="debug" hidden><iframe title="独立调试面板" id="debugFrame"></iframe></aside>
+</div>
+<dialog id="annotation" aria-labelledby="noteTitle" aria-describedby="noteBody">
+  <div class="row">
+    <h2 id="noteTitle">注释</h2>
+    <button class="icon end" id="closeNote" aria-label="关闭注释" autofocus>×</button>
+  </div>
+  <p id="noteBody"></p>
+</dialog>
+<dialog id="login">
+  <img src="/assets/icon.svg" width="42" alt="">
+  <h2>微信扫码登录</h2>
+  <img id="qr" hidden alt="请用微信扫码">
+  <p id="loginState" aria-live="polite"></p>
+  <button class="primary" id="start">获取二维码</button>
+  <button class="minor" id="cancel">取消登录</button>
+  <button class="minor" id="demo">进入离线演示</button>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>

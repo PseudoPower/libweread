@@ -5,14 +5,17 @@
 #include <curl/curl.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
 
 struct wr_hal_posix {
     char kv_path[512];
     bool verbose_log;
+    atomic_bool cancelled;
 };
 
 /* ============================================================================
@@ -53,7 +56,8 @@ static size_t curl_header_cb(char *buffer, size_t size, size_t nitems, void *use
         val_len--;
     }
 
-    char value[512];
+    char value[1024];
+    if (val_len >= sizeof(value) && !strcasecmp(name, "Location")) return total;
     if (val_len >= sizeof(value)) val_len = sizeof(value) - 1;
     memcpy(value, val_start, val_len);
     value[val_len] = '\0';
@@ -74,21 +78,34 @@ static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata
     return total;
 }
 
+void wr_hal_posix_set_cancelled(wr_hal_posix_t *p, bool cancelled) {
+    atomic_store(&p->cancelled, cancelled);
+}
+
+static int check_cancel(void *ctx, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un) {
+    (void)dt; (void)dn; (void)ut; (void)un;
+    wr_hal_posix_t *p = ctx;
+    return atomic_load(&p->cancelled) ? 1 : 0;
+}
+
 static wr_err_t posix_http_request(void *ctx,
                                    const wr_http_req_t *req,
                                    wr_http_on_header_cb on_header,
                                    wr_http_on_body_cb on_body,
                                    void *cb_ctx,
                                    wr_http_resp_t *resp) {
-    (void)ctx;
     if (!req || !req->url || !resp) return WR_ERR_INVALID_ARG;
     resp->status_code = 0;
 
     CURL *curl = curl_easy_init();
     if (!curl) return WR_ERR_NOMEM;
 
+    bool follow_redirects = req->method == WR_HTTP_GET && !req->no_redirect;
     struct curl_slist *hdrs = NULL;
     for (size_t i = 0; i < req->header_count; ++i) {
+        if (req->headers[i].name && strcmp(req->headers[i].name, "accessToken") == 0) {
+            follow_redirects = false;
+        }
         char line[768];
         snprintf(line, sizeof(line), "%s: %s",
                  req->headers[i].name ? req->headers[i].name : "",
@@ -104,7 +121,11 @@ static wr_err_t posix_http_request(void *ctx,
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &cb);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &cb);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    /* Never forward custom session headers to a redirect target. */
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, follow_redirects ? 1L : 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, check_cancel);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, ctx);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 
@@ -128,7 +149,7 @@ static wr_err_t posix_http_request(void *ctx,
     curl_slist_free_all(hdrs);
     curl_easy_cleanup(curl);
 
-    if (cb.aborted) {
+    if (cb.aborted || res == CURLE_ABORTED_BY_CALLBACK) {
         return WR_ERR_ABORTED;
     }
     if (res != CURLE_OK) {
@@ -310,6 +331,7 @@ wr_hal_posix_t *wr_hal_posix_create(const char *kv_file_path, bool verbose_log) 
 
     wr_hal_posix_t *p = (wr_hal_posix_t *)calloc(1, sizeof(wr_hal_posix_t));
     if (!p) return NULL;
+    atomic_init(&p->cancelled, false);
     p->verbose_log = verbose_log;
 
     if (kv_file_path && kv_file_path[0]) {

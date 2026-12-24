@@ -1,0 +1,47 @@
+<svg viewBox="0 0 520 180" xmlns="http://www.w3.org/2000/svg">
+<defs>
+  <linearGradient id="mist" x2="0" y2="1">
+    <stop stop-color="#668d82"/><stop offset="1" stop-color="#bfcfc1" stop-opacity="0"/>
+  </linearGradient>
+  <linearGradient id="hill" x2="0" y2="1">
+    <stop stop-color="#35645c"/><stop offset="1" stop-color="#94b4a0" stop-opacity=".08"/>
+  </linearGradient>
+  <linearGradient id="ink" x2="0" y2="1">
+    <stop stop-color="#274a44"/><stop offset="1" stop-color="#619582" stop-opacity=".24"/>
+  </linearGradient>
+  <linearGradient id="fade">
+    <stop stop-color="white" stop-opacity="0"/><stop offset=".32" stop-color="white"/><stop offset=".86" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/>
+  </linearGradient>
+  <mask id="edge"><rect width="520" height="180" fill="url(#fade)"/></mask>
+  <filter id="grain" x="0" y="0" width="100%" height="100%">
+    <feTurbulence type="fractalNoise" baseFrequency=".08 .17" numOctaves="4" seed="13" result="noise"/>
+    <feDisplacementMap in="SourceGraphic" in2="noise" scale="11" xChannelSelector="R" yChannelSelector="B"/>
+  </filter>
+  <g id="tree" fill="#315b50"><path d="m0 0-3 10 2-1-4 7 3-1-4 7 5-1v4h2v-4l5 1-4-7 3 1-4-7 2 1z"/></g>
+  <path id="bird" d="M0 0q5 0 7 5 3-5 9-3-6 0-9 5Q6 3 0 0" fill="#35584d"/>
+</defs>
+<g mask="url(#edge)">
+  <circle cx="298" cy="54" r="25" fill="#dc986a" opacity=".87"/>
+  <g filter="url(#grain)">
+    <path fill="url(#mist)" opacity=".43" d="M0 120 80 90 122 85 175 68 195 72 240 53 252 57 262 54 301 73 338 62 390 84 448 58 520 66V140H0Z"/>
+    <path fill="url(#mist)" opacity=".62" d="M0 119 54 89 107 72 139 87 165 88 185 96 206 94 224 105 245 106 273 96 309 89 347 64 372 55 389 40 408 37 434 55 459 40 483 29 520 57V135H0Z"/>
+    <path fill="url(#hill)" opacity=".7" d="M0 106 29 79 52 72 91 93 122 94 142 104 160 99 193 109 216 110 254 130H0Z"/>
+    <path fill="url(#hill)" opacity=".8" d="M140 130 210 128 236 114 263 111 280 102 299 105 324 92 342 91 370 74 398 70 413 65 440 69 477 48 512 51 530 133Z"/>
+    <path fill="url(#ink)" opacity=".83" d="M250 140 300 127 324 127 357 109 375 107 410 87 425 90 462 69 502 55 530 63 530 146Z"/>
+    <path fill="url(#ink)" d="M330 147 360 137 377 137 394 127 415 128 451 106 464 111 491 94 530 86V147Z"/>
+  </g>
+  <g opacity=".73">
+    <use href="#tree" transform="translate(434 103) scale(.63)"/><use href="#tree" transform="translate(441 106) scale(.4)"/><use href="#tree" transform="translate(446 95) scale(.76)"/><use href="#tree" transform="translate(455 90) scale(.9)"/><use href="#tree" transform="translate(466 90) scale(1)"/><use href="#tree" transform="translate(478 97) scale(.4)"/><use href="#tree" transform="translate(485 81) scale(.87)"/>
+    <use href="#tree" transform="translate(417 112) scale(.6)"/><use href="#tree" transform="translate(424 113) scale(.47)"/><use href="#tree" transform="translate(405 115) scale(.53)"/><use href="#tree" transform="translate(396 118) scale(.47)"/>
+  </g>
+  <path stroke="#70998e" stroke-width=".7" opacity=".7" d="M44 133h141m92-3h41m-182 8h75m-108 5h37m120-6h50m-10 6h59m-37-4h102m-32 7h97m-300 1h48m-26 7h82m-69 3h45m62-5h49m-91 11h53m72-13h21"/>
+  <g fill="#314e47">
+    <path d="M208 144q23 4 46-1l-7 6h-31Z"/>
+    <path d="M226 145v-5q8-10 17 0v5zm-6-12 2-1 1 5-1 9h-3l1-7-2-1z"/>
+    <circle cx="221" cy="131" r="1.8"/>
+    <path stroke="#314e47" stroke-width=".9" d="m207 151 20-19"/>
+  </g>
+  <use href="#bird" transform="translate(188 42) rotate(9) scale(.75)"/>
+  <use href="#bird" transform="translate(205 31) rotate(-14) scale(.92)"/>
+  <use href="#bird" transform="translate(229 36) rotate(-22) scale(.6)"/>
+</g></svg>

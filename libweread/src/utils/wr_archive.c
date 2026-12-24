@@ -129,6 +129,31 @@ wr_err_t wr_archive_unpack_tar(const uint8_t *tar_data,
 #define WR_ZIP_EOCD_SIG 0x06054B50u
 
 #define WR_ZIP_MAX_ENTRY_OUT (8u * 1024u * 1024u)
+#define WR_ZIP_MAX_TOTAL_OUT (32u * 1024u * 1024u)
+
+typedef struct {
+    wr_archive_entry_cb cb;
+    const char *name;
+    void *ctx;
+    size_t count;
+    bool aborted;
+    bool oversized;
+    size_t remaining;
+} zip_output_t;
+
+static bool emit_chunk(zip_output_t *out, const uint8_t *data, size_t n) {
+    if (n > WR_ZIP_MAX_ENTRY_OUT - out->count || n > out->remaining) {
+        out->oversized = true;
+        return false;
+    }
+    out->remaining -= n;
+    out->count += n;
+    if (out->cb && !out->cb(out->name, data, n, out->ctx)) {
+        out->aborted = true;
+        return false;
+    }
+    return true;
+}
 
 #ifdef ESP_PLATFORM
 
@@ -138,7 +163,7 @@ static wr_err_t inflate_zip_entry(const wr_hal_t *hal,
                                   size_t in_avail,
                                   bool encrypted,
                                   wr_zipcrypto_t *zc,
-                                  wr_buf_t *out_buf,
+                                  zip_output_t *out_buf,
                                   size_t *out_consumed) {
     tinfl_decompressor *decomp = (tinfl_decompressor *)wr_alloc(hal, sizeof(tinfl_decompressor));
     uint8_t *dict = (uint8_t *)wr_alloc(hal, TINFL_LZ_DICT_SIZE);
@@ -179,7 +204,7 @@ static wr_err_t inflate_zip_entry(const wr_hal_t *hal,
                                   dict, dict + dict_ofs, &out_bytes, flags);
 
         if (out_bytes > 0) {
-            if (!wr_buf_append(out_buf, dict + dict_ofs, out_bytes)) {
+            if (!emit_chunk(out_buf, dict + dict_ofs, out_bytes)) {
                 wr_free(hal, decomp);
                 wr_free(hal, dict);
                 return WR_ERR_NOMEM;
@@ -217,7 +242,7 @@ static wr_err_t inflate_zip_entry(const wr_hal_t *hal,
                                   size_t in_avail,
                                   bool encrypted,
                                   wr_zipcrypto_t *zc,
-                                  wr_buf_t *out_buf,
+                                  zip_output_t *out_buf,
                                   size_t *out_consumed) {
     (void)hal;
     z_stream strm;
@@ -261,7 +286,7 @@ static wr_err_t inflate_zip_entry(const wr_hal_t *hal,
                 return WR_ERR_ARCHIVE;
             }
             size_t produced = sizeof(out_chunk) - strm.avail_out;
-            if (produced > 0 && !wr_buf_append(out_buf, out_chunk, produced)) {
+            if (produced > 0 && !emit_chunk(out_buf, out_chunk, produced)) {
                 inflateEnd(&strm);
                 return WR_ERR_NOMEM;
             }
@@ -283,7 +308,7 @@ static wr_err_t inflate_zip_entry(const wr_hal_t *hal,
 
 #endif /* ESP_PLATFORM */
 
-wr_err_t wr_archive_unpack_zip(const wr_hal_t *hal,
+wr_err_t wr_archive_stream_zip(const wr_hal_t *hal,
                                const uint8_t *zip_data,
                                size_t zip_len,
                                const uint8_t *zip_pwd,
@@ -295,6 +320,7 @@ wr_err_t wr_archive_unpack_zip(const wr_hal_t *hal,
     size_t pos = 0;
     size_t entries_seen = 0;
 
+    size_t remaining = WR_ZIP_MAX_TOTAL_OUT;
     while (pos + 4 <= zip_len) {
         uint32_t sig = rd_le32(zip_data + pos);
         if (sig == WR_ZIP_CD_SIG || sig == WR_ZIP_EOCD_SIG) {
@@ -320,7 +346,9 @@ wr_err_t wr_archive_unpack_zip(const wr_hal_t *hal,
         }
 
         char fname[256];
-        size_t copy_len = (fname_len < sizeof(fname) - 1) ? fname_len : (sizeof(fname) - 1);
+        if (!fname_len || fname_len >= sizeof(fname) || memchr(zip_data + pos, 0, fname_len))
+            return WR_ERR_ARCHIVE;
+        size_t copy_len = fname_len;
         memcpy(fname, zip_data + pos, copy_len);
         fname[copy_len] = '\0';
         pos += (size_t)fname_len + (size_t)extra_len;
@@ -363,6 +391,8 @@ wr_err_t wr_archive_unpack_zip(const wr_hal_t *hal,
 
         entries_seen++;
 
+        zip_output_t out = {.cb = is_dir ? NULL : on_entry, .name = fname,
+                            .ctx = user_ctx, .remaining = remaining};
         if (method == 0) {
             /* STORED */
             size_t data_len = payload_avail;
@@ -380,40 +410,29 @@ wr_err_t wr_archive_unpack_zip(const wr_hal_t *hal,
             }
 
             if (!is_dir) {
-                if (encrypted) {
-                    uint8_t *plain = (uint8_t *)wr_alloc(hal, data_len > 0 ? data_len : 1);
-                    if (!plain) return WR_ERR_NOMEM;
-                    for (size_t k = 0; k < data_len; ++k) {
-                        plain[k] = wr_zipcrypto_decrypt_byte(&zc, zip_data[pos + k]);
+                uint8_t plain[512];
+                for (size_t off = 0; off < data_len;) {
+                    size_t n = data_len - off;
+                    if (n > sizeof(plain)) n = sizeof(plain);
+                    const uint8_t *chunk = zip_data + pos + off;
+                    if (encrypted) {
+                        for (size_t k = 0; k < n; ++k)
+                            plain[k] = wr_zipcrypto_decrypt_byte(&zc, chunk[k]);
+                        chunk = plain;
                     }
-                    bool keep = on_entry(fname, plain, data_len, user_ctx);
-                    wr_free(hal, plain);
-                    if (!keep) return WR_ERR_ABORTED;
-                } else {
-                    if (!on_entry(fname, zip_data + pos, data_len, user_ctx)) {
-                        return WR_ERR_ABORTED;
-                    }
+                    if (!emit_chunk(&out, chunk, n)) return out.aborted ? WR_ERR_ABORTED : WR_ERR_ARCHIVE;
+                    off += n;
                 }
             }
             pos += data_len;
         } else if (method == 8) {
             /* DEFLATE */
-            wr_buf_t out_buf;
-            wr_buf_init(&out_buf, hal, WR_ZIP_MAX_ENTRY_OUT);
             size_t consumed = 0;
             wr_err_t rc = inflate_zip_entry(hal, zip_data + pos, payload_avail,
-                                            encrypted, &zc, &out_buf, &consumed);
-            if (rc != WR_OK) {
-                wr_buf_free(&out_buf);
-                return encrypted ? WR_ERR_CRYPTO : rc;
-            }
-            if (!is_dir) {
-                bool keep = on_entry(fname, out_buf.data, out_buf.len, user_ctx);
-                wr_buf_free(&out_buf);
-                if (!keep) return WR_ERR_ABORTED;
-            } else {
-                wr_buf_free(&out_buf);
-            }
+                                            encrypted, &zc, &out, &consumed);
+            if (out.aborted) return WR_ERR_ABORTED;
+            if (out.oversized) return WR_ERR_ARCHIVE;
+            if (rc != WR_OK) return encrypted ? WR_ERR_CRYPTO : rc;
             pos += consumed;
         } else {
             return WR_ERR_ARCHIVE;
@@ -431,7 +450,36 @@ wr_err_t wr_archive_unpack_zip(const wr_hal_t *hal,
                 pos += 12;
             }
         }
+        remaining = out.remaining;
+        if (!is_dir && !on_entry(fname, NULL, 0, user_ctx)) return WR_ERR_ABORTED;
     }
 
     return (entries_seen > 0) ? WR_OK : WR_ERR_ARCHIVE;
+}
+
+/* Preserve the original whole-entry interface for existing callers. */
+typedef struct {
+    wr_buf_t bytes;
+    wr_archive_entry_cb cb;
+    void *ctx;
+} joined_entry_t;
+
+static bool join_chunk(const char *name, const uint8_t *data, size_t n, void *ctx) {
+    joined_entry_t *entry = ctx;
+    if (data) return wr_buf_append(&entry->bytes, data, n);
+    bool ok = entry->cb(name, entry->bytes.data, entry->bytes.len, entry->ctx);
+    entry->bytes.len = 0;
+    return ok;
+}
+
+wr_err_t wr_archive_unpack_zip(const wr_hal_t *hal, const uint8_t *zip_data, size_t zip_len,
+                               const uint8_t *zip_pwd, size_t zip_pwd_len,
+                               wr_archive_entry_cb cb, void *ctx) {
+    if (!cb) return WR_ERR_ARCHIVE;
+    joined_entry_t entry = {.cb = cb, .ctx = ctx};
+    wr_buf_init(&entry.bytes, hal, WR_ZIP_MAX_ENTRY_OUT);
+    wr_err_t rc = wr_archive_stream_zip(hal, zip_data, zip_len, zip_pwd, zip_pwd_len, join_chunk, &entry);
+    if (entry.bytes.oom) rc = WR_ERR_NOMEM;
+    wr_buf_free(&entry.bytes);
+    return rc;
 }

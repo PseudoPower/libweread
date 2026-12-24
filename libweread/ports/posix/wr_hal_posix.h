@@ -18,6 +18,8 @@ typedef struct wr_hal_posix wr_hal_posix_t;
  */
 wr_hal_posix_t *wr_hal_posix_create(const char *kv_file_path, bool verbose_log);
 void wr_hal_posix_fill(wr_hal_posix_t *p, wr_hal_t *out_hal);
+/* Thread-safe interrupt for long polls. Clear it before starting the next task. */
+void wr_hal_posix_set_cancelled(wr_hal_posix_t *posix_hal, bool cancelled);
 void wr_hal_posix_destroy(wr_hal_posix_t *p);
 
 #ifdef __cplusplus

@@ -13,6 +13,7 @@ static int random_0_to_999(wr_client_t *c) {
 }
 
 wr_err_t wr_auth_start_qr(wr_client_t *client, wr_qr_session_t *out_qr) {
+    wr_clear_last_error(client);
     if (!client || !out_qr) return WR_ERR_INVALID_ARG;
     memset(out_qr, 0, sizeof(*out_qr));
 
@@ -73,14 +74,22 @@ wr_err_t wr_auth_start_qr(wr_client_t *client, wr_qr_session_t *out_qr) {
         return WR_ERR_JSON;
     }
 
-    /* Decode QR PNG/JPEG base64 */
-    size_t max_img = (v_b64.len * 3u) / 4u + 4u;
+    /* The JSON slice still contains escapes (notably \/ in JPEG base64).
+     * All other fields are copied. Unescape forward into the beginning of
+     * the response, always behind the input, to avoid a second large buffer. */
+    char *b64 = (char *)body.data;
+    if (!wr_json_get_str(&v_b64, b64, v_b64.len + 1)) {
+        wr_buf_free(&body);
+        return WR_ERR_JSON;
+    }
+    size_t b64_len = strlen(b64);
+    size_t max_img = (b64_len * 3u) / 4u + 4u;
     uint8_t *img = (uint8_t *)wr_alloc(&client->hal, max_img);
     if (!img) {
         wr_buf_free(&body);
         return WR_ERR_NOMEM;
     }
-    size_t img_len = wr_base64_decode(v_b64.start, v_b64.len, img, max_img);
+    size_t img_len = wr_base64_decode(b64, b64_len, img, max_img);
     wr_buf_free(&body);
 
     if (img_len == (size_t)-1 || img_len == 0) {
@@ -107,6 +116,7 @@ wr_err_t wr_auth_poll_qr(wr_client_t *client,
                          wr_qr_status_t *out_status,
                          char *wx_code_buf,
                          size_t wx_code_buf_size) {
+    wr_clear_last_error(client);
     if (!client || !qr || !qr->uuid[0] || !out_status) return WR_ERR_INVALID_ARG;
     *out_status = WR_QR_ERROR;
     if (wx_code_buf && wx_code_buf_size > 0) wx_code_buf[0] = '\0';
@@ -196,7 +206,23 @@ static wr_err_t parse_and_save_login_resp(wr_client_t *client, const char *json,
     return wr_client_set_session(client, &sess);
 }
 
+static bool append_device_fields(wr_buf_t *out, int64_t ts, int rnd, const char *sig,
+                                 const char *name, bool qr) {
+    char numbers[80];
+    int n = snprintf(numbers, sizeof(numbers), ",\"timestamp\":%lld,\"random\":%d",
+                     (long long)ts, rnd);
+    return n > 0 && (size_t)n < sizeof(numbers) &&
+           wr_buf_append_str(out, numbers) &&
+           wr_buf_append_str(out, ",\"signature\":") &&
+           wr_json_write_escaped_str(out, sig) &&
+           (!qr || wr_buf_append_str(out, ",\"isFromQrcode\":1,\"isAutoLogout\":0,\"deviceType\":3")) &&
+           wr_buf_append_str(out, ",\"deviceName\":") &&
+           wr_json_write_escaped_str(out, name) &&
+           wr_buf_append_ch(out, '}') && wr_buf_terminate(out);
+}
+
 wr_err_t wr_auth_login(wr_client_t *client, const char *wx_code) {
+    wr_clear_last_error(client);
     if (!client || !wx_code || !wx_code[0]) return WR_ERR_INVALID_ARG;
 
     const char *dev_id = wr_client_device_id(client);
@@ -213,15 +239,7 @@ wr_err_t wr_auth_login(wr_client_t *client, const char *wx_code) {
     wr_json_write_escaped_str(&req_json, dev_id);
     wr_buf_append_str(&req_json, ",\"trackId\":\"\"");
 
-    char num_part[160];
-    snprintf(num_part, sizeof(num_part),
-             ",\"timestamp\":%lld,\"random\":%d,\"signature\":\"%s\","
-             "\"isFromQrcode\":1,\"isAutoLogout\":0,\"deviceType\":3,\"deviceName\":",
-             (long long)ts, rnd, sig);
-    wr_buf_append_str(&req_json, num_part);
-    wr_json_write_escaped_str(&req_json, client->device_name);
-    wr_buf_append_ch(&req_json, '}');
-    if (!wr_buf_terminate(&req_json)) {
+    if (!append_device_fields(&req_json, ts, rnd, sig, client->device_name, true)) {
         wr_buf_free(&req_json);
         return WR_ERR_NOMEM;
     }
@@ -242,6 +260,7 @@ wr_err_t wr_auth_login(wr_client_t *client, const char *wx_code) {
 }
 
 wr_err_t wr_auth_refresh(wr_client_t *client, const char *ref_cgi) {
+    wr_clear_last_error(client);
     if (!client) return WR_ERR_INVALID_ARG;
     if (!client->session.refresh_token[0]) {
         return WR_ERR_AUTH_EXPIRED;
@@ -262,14 +281,7 @@ wr_err_t wr_auth_refresh(wr_client_t *client, const char *ref_cgi) {
     wr_buf_append_str(&req_json, ",\"wxToken\":0,\"inBackground\":0,\"trackId\":\"\",\"kickType\":1,\"refCgi\":");
     wr_json_write_escaped_str(&req_json, ref_cgi ? ref_cgi : "");
 
-    char num_part[140];
-    snprintf(num_part, sizeof(num_part),
-             ",\"timestamp\":%lld,\"random\":%d,\"signature\":\"%s\",\"deviceName\":",
-             (long long)ts, rnd, sig);
-    wr_buf_append_str(&req_json, num_part);
-    wr_json_write_escaped_str(&req_json, client->device_name);
-    wr_buf_append_ch(&req_json, '}');
-    if (!wr_buf_terminate(&req_json)) {
+    if (!append_device_fields(&req_json, ts, rnd, sig, client->device_name, false)) {
         wr_buf_free(&req_json);
         return WR_ERR_NOMEM;
     }

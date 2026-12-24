@@ -25,6 +25,7 @@ typedef struct {
     const uint8_t *body;
     size_t body_len;
     uint32_t timeout_ms;
+    bool no_redirect; /* Resource requests must stay on the validated host. */
 } wr_http_req_t;
 
 /* Called for each response header (name/value are NUL-terminated) */

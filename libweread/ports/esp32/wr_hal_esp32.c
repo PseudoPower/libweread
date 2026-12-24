@@ -70,6 +70,7 @@ static wr_err_t esp32_http_request(void *ctx,
     esp_http_client_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.url = req->url;
+    cfg.disable_auto_redirect = req->no_redirect;
     cfg.method = (req->method == WR_HTTP_POST) ? HTTP_METHOD_POST : HTTP_METHOD_GET;
     cfg.timeout_ms = (req->timeout_ms > 0) ? (int)req->timeout_ms : 15000;
     cfg.buffer_size = 4096;

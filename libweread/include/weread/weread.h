@@ -3,12 +3,13 @@
 
 #include "weread_hal.h"
 #include "weread_types.h"
+#include "weread_reader.h"
+#include "weread_epub.h"
+#include "weread_offline.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-typedef struct wr_client wr_client_t;
 
 typedef struct {
     const char *base_url;    /* NULL -> default "https://i.weread.qq.com" */
@@ -98,12 +99,6 @@ wr_err_t wr_book_get_chapters(wr_client_t *client,
                               void *user_ctx,
                               int64_t *out_synckey);
 
-typedef struct {
-    bool include_epub_meta_chapter; /* If true and format==EPUB, sends chapters="0,<uid>" */
-    bool strip_html_to_text;        /* If true, streams clean UTF-8 plain text; if false, raw XHTML/TXT */
-    bool preview_only;              /* preview=1 query flag */
-} wr_download_opts_t;
-
 /* GET /book/chapterdownload -> decrypt (AES encryptkey + ZipCrypto) -> unpack (ZIP/TAR) -> stream */
 wr_err_t wr_book_download_chapter(wr_client_t *client,
                                   const wr_book_t *book,
@@ -116,27 +111,12 @@ wr_err_t wr_book_download_chapter(wr_client_t *client,
  * 4. Standalone Utilities (exposed for custom pipelines / testing)
  * ========================================================================== */
 
-/* Streaming XHTML -> UTF-8 plain text converter (constant RAM, no DOM) */
-typedef struct {
-    int state;
-    char tag_buf[32];
-    size_t tag_len;
-    bool is_closing_tag;
-    int skip_depth;     /* >0 inside <head>, <style>, <script> */
-    char skip_tag[16];
-    char entity_buf[16];
-    size_t entity_len;
-    bool pending_space;
-    int pending_newlines;
-    bool emitted_any;
-    wr_data_cb on_text;
-    void *user_ctx;
-    bool aborted;
-} wr_xhtml_cleaner_t;
-
-void wr_xhtml_cleaner_init(wr_xhtml_cleaner_t *cleaner, wr_data_cb on_text, void *user_ctx);
-bool wr_xhtml_cleaner_feed(wr_xhtml_cleaner_t *cleaner, const uint8_t *data, size_t len);
-bool wr_xhtml_cleaner_finish(wr_xhtml_cleaner_t *cleaner);
+/* Optional file cache. Pass an existing private directory on POSIX or a
+ * mounted ESP-IDF VFS. Each client is single-writer. NULL disables caching.
+ * Metadata reads default to network; set max_age_ms > 0 to reuse recent JSON.
+ * UINT32_MAX reads snapshots of any age without accessing the network. */
+wr_err_t wr_client_set_cache_dir(wr_client_t *client, const char *directory);
+void wr_client_set_metadata_max_age(wr_client_t *client, uint32_t max_age_ms);
 
 #ifdef __cplusplus
 }

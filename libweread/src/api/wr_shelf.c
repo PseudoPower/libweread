@@ -44,6 +44,7 @@ wr_err_t wr_shelf_sync_ids(wr_client_t *client,
                            void *user_ctx,
                            int64_t *out_synckey,
                            int32_t *out_book_count) {
+    wr_clear_last_error(client);
     if (!client) return WR_ERR_INVALID_ARG;
 
     char path[128];
@@ -51,7 +52,7 @@ wr_err_t wr_shelf_sync_ids(wr_client_t *client,
 
     wr_buf_t body;
     wr_buf_init(&body, &client->hal, 512u * 1024u);
-    wr_err_t rc = wr_http_request_json(client, WR_HTTP_GET, path, true, true, NULL, 0, &body);
+    wr_err_t rc = wr_metadata_request(client, path, NULL, &body);
     if (rc != WR_OK) {
         wr_buf_free(&body);
         return rc;
@@ -134,6 +135,8 @@ static bool on_book_elem(const wr_json_val_t *elem, size_t index, void *user_ctx
         !wr_json_get_str(&v, b.book_id, sizeof(b.book_id))) {
         return true;
     }
+    if (wr_json_obj_get(elem, "cover", &v) && v.type == WR_JSON_STRING && v.len < sizeof(b.cover))
+        wr_json_get_str(&v, b.cover, sizeof(b.cover));
     if (wr_json_obj_get(elem, "title", &v))          wr_json_get_str(&v, b.title, sizeof(b.title));
     if (wr_json_obj_get(elem, "author", &v))         wr_json_get_str(&v, b.author, sizeof(b.author));
     if (wr_json_obj_get(elem, "format", &v)) {
@@ -180,6 +183,7 @@ wr_err_t wr_shelf_fetch_books(wr_client_t *client,
                               size_t book_id_count,
                               wr_book_cb on_book,
                               void *user_ctx) {
+    wr_clear_last_error(client);
     if (!client || (!book_ids && book_id_count > 0)) return WR_ERR_INVALID_ARG;
     if (book_id_count == 0) return WR_OK;
 
@@ -198,8 +202,7 @@ wr_err_t wr_shelf_fetch_books(wr_client_t *client,
 
     wr_buf_t body;
     wr_buf_init(&body, &client->hal, 2u * 1024u * 1024u);
-    wr_err_t rc = wr_http_request_json(client, WR_HTTP_POST, "/shelf/syncbook", true, true,
-                                       (const char *)req_json.data, 0, &body);
+    wr_err_t rc = wr_metadata_request(client, "/shelf/syncbook", (const char *)req_json.data, &body);
     wr_buf_free(&req_json);
     if (rc != WR_OK) {
         wr_buf_free(&body);
@@ -227,6 +230,7 @@ wr_err_t wr_shelf_sync_full(wr_client_t *client,
                             wr_book_cb on_book,
                             void *user_ctx,
                             int64_t *out_synckey) {
+    wr_clear_last_error(client);
     if (!client) return WR_ERR_INVALID_ARG;
 
     char path[128];
@@ -234,7 +238,7 @@ wr_err_t wr_shelf_sync_full(wr_client_t *client,
 
     wr_buf_t body;
     wr_buf_init(&body, &client->hal, 4u * 1024u * 1024u);
-    wr_err_t rc = wr_http_request_json(client, WR_HTTP_GET, path, true, true, NULL, 0, &body);
+    wr_err_t rc = wr_metadata_request(client, path, NULL, &body);
     if (rc != WR_OK) {
         wr_buf_free(&body);
         return rc;

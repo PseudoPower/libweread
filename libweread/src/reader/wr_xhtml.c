@@ -97,9 +97,20 @@ static int tag_newline_count(const char *tag, bool is_closing) {
     return 0;
 }
 
+static bool image_tag(wr_xhtml_cleaner_t *c) {
+    if (!c->elements || c->is_closing_tag) return false;
+    c->tag_buf[c->tag_len] = 0;
+    return (c->skip_depth == 0 && !strcmp(c->tag_buf, "img")) ||
+           ((c->skip_depth == 0 || !strcmp(c->skip_tag, "svg")) && !strcmp(c->tag_buf, "image"));
+}
+
 static void handle_tag_complete(wr_xhtml_cleaner_t *c) {
     c->tag_buf[c->tag_len] = '\0';
     if (c->tag_len == 0) return;
+    if (image_tag(c)) {
+        if (!wr_elements_image(c->elements, !strcmp(c->tag_buf, "image"))) c->aborted = true;
+        return;
+    }
 
     if (c->skip_depth > 0) {
         if (c->is_closing_tag && wr_strcasecmp(c->tag_buf, c->skip_tag) == 0) {
@@ -122,12 +133,16 @@ static void handle_tag_complete(wr_xhtml_cleaner_t *c) {
 
     int nl = tag_newline_count(c->tag_buf, c->is_closing_tag);
     if (nl > 0) {
+        if (c->elements && !wr_elements_boundary(c->elements, c->tag_buf, c->is_closing_tag)) {
+            c->aborted = true;
+            return;
+        }
         request_newlines(c, nl);
     }
 }
 
-static size_t encode_cp_utf8(uint32_t cp, char out[4]) {
-    if (cp == 0 || cp > 0x10FFFFu) return 0;
+size_t wr_encode_utf8(uint32_t cp, char out[4]) {
+    if (cp == 0 || cp > 0x10FFFFu || (cp >= 0xd800u && cp <= 0xdfffu)) return 0;
     if (cp <= 0x7Fu) {
         out[0] = (char)cp;
         return 1;
@@ -163,7 +178,11 @@ static bool handle_entity_complete(wr_xhtml_cleaner_t *c) {
         }
         if (end && *end == '\0' && cp > 0 && cp <= 0x10FFFFu) {
             char utf8[4];
-            size_t n = encode_cp_utf8((uint32_t)cp, utf8);
+            size_t n = wr_encode_utf8((uint32_t)cp, utf8);
+            if (cp == '\n' && c->elements && !wr_elements_boundary(c->elements, "br", false)) {
+                c->aborted = true;
+                return false;
+            }
             if (n > 0) return emit_text_bytes(c, utf8, n);
         }
     } else if (strcmp(e, "amp") == 0)    { return emit_text_bytes(c, "&", 1); }
@@ -203,7 +222,11 @@ bool wr_xhtml_cleaner_feed(wr_xhtml_cleaner_t *c, const uint8_t *data, size_t le
     if (c->aborted) return false;
 
     for (size_t i = 0; i < len; ++i) {
+        if (c->aborted) return false;
         unsigned char ch = data[i];
+
+        if ((c->state == XH_TAG_ATTR || c->state == XH_TAG_QUOTE_S || c->state == XH_TAG_QUOTE_D) &&
+            !(ch == '>' && c->state == XH_TAG_ATTR) && image_tag(c)) wr_elements_attr(c->elements, ch);
 
         switch (c->state) {
             case XH_TEXT:

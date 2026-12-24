@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>WeRead · 调试面板</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="icon" href="/assets/icon.svg">
+  <link rel="stylesheet" href="/debug/debug.css">
+  <script type="module" src="/debug/debug.js"></script>
+</head>
+<body>
+  <header>
+    <span class="logo">›_</span><b>调试面板</b>
+    <span id="flag">连接中</span>
+    <a href="/debug" id="pop" target="_blank" rel="noopener" title="独立窗口打开">↗</a>
+    <button id="close" title="关闭调试面板">×</button>
+  </header>
+  <section id="stats">
+    <div>当前内存<strong id="live">—</strong></div>
+    <div>内存峰值<strong id="peak">—</strong></div>
+    <div>累计分配次数<strong id="allocations">—</strong></div>
+  </section>
+  <p class="hint">仅统计当前客户端通过 libweread HAL 申请的内存</p>
+  <div class="connection"><span id="readOrigin"></span><button id="toggleNetwork">模拟断网</button></div>
+  <nav>
+    <button id="network" class="active">请求记录</button><button id="library">库调用</button><button id="objects">数据结构</button>
+  </nav>
+  <section id="log">
+    <div class="tools">
+      <label><input type="checkbox" id="errors"> 仅错误</label>
+      <button id="pause">暂停</button>
+      <button id="clear">清空</button>
+    </div>
+    <div id="list"></div>
+  </section>
+  <section id="data" hidden>
+    <div id="actions" hidden>
+      <div>同步书架 <button id="batch">分批</button><button id="full">全量</button></div>
+      <div>章节请求 <button id="preview">试读</button><button id="meta">包含元数据</button><button id="reload">重读</button></div>
+    </div>
+    <div id="images"></div>
+    <pre id="details"></pre>
+  </section>
+</body>
+</html>

@@ -25,6 +25,8 @@ struct wr_client {
     bool logged_in;
 
     wr_error_detail_t last_err;
+    char cache_dir[512];
+    uint32_t metadata_max_age_ms;
 };
 
 /* ============================================================================
@@ -74,6 +76,10 @@ wr_err_t wr_http_request_stream(wr_client_t *c,
                                 wr_http_on_body_cb on_body,
                                 void *cb_ctx,
                                 wr_http_resp_t *out_resp);
+
+wr_err_t wr_http_get_resource(wr_client_t *c, const char *url, bool chapter_tar,
+                              wr_http_on_header_cb on_header, wr_http_on_body_cb on_body,
+                              void *ctx, wr_http_resp_t *resp);
 
 wr_err_t wr_map_server_error(wr_client_t *c, int http_status, const char *body, size_t body_len);
 void wr_clear_last_error(wr_client_t *c);
@@ -180,10 +186,63 @@ wr_err_t wr_archive_unpack_zip(const wr_hal_t *hal,
                                wr_archive_entry_cb on_entry,
                                void *user_ctx);
 
+/* The last call for each completed ZIP entry is (name, NULL, 0, ctx). */
+wr_err_t wr_archive_stream_zip(const wr_hal_t *hal, const uint8_t *zip_data, size_t zip_len,
+                               const uint8_t *zip_pwd, size_t zip_pwd_len,
+                               wr_archive_entry_cb on_chunk, void *ctx);
+
 /* Utility: case-insensitive ASCII compare & format string conversion */
 int wr_strcasecmp(const char *a, const char *b);
 bool wr_ends_with_ci(const char *s, const char *suffix);
 wr_book_format_t wr_parse_format(const char *fmt);
 const char *wr_format_to_str(wr_book_format_t fmt);
+
+/* File names are derived locally, never copied from resource URLs. */
+#define WR_PATH_CAP 620
+typedef struct {
+    FILE *fp;
+    char path[WR_PATH_CAP];
+    char temp[WR_PATH_CAP];
+} wr_file_t;
+void wr_cache_key(const char *identity, char key[WR_IMAGE_KEY_LEN]);
+bool wr_cache_path(wr_client_t *c, const char *key, const char *ext, char *path);
+bool wr_file_begin(wr_file_t *f, const char *path);
+bool wr_file_end(wr_file_t *f, bool commit);
+wr_err_t wr_metadata_request(wr_client_t *c, const char *path, const char *request, wr_buf_t *out);
+
+typedef struct wr_image_reader wr_image_reader_t;
+wr_image_reader_t *wr_images_new(wr_client_t *c, const wr_book_t *book, const wr_chapter_t *chapter,
+                                 const wr_download_opts_t *opts, const wr_reader_t *reader);
+void wr_images_free(wr_image_reader_t *r);
+bool wr_images_document(wr_image_reader_t *r, const char *path, const uint8_t *data, size_t len);
+void wr_images_embedded(wr_image_reader_t *r, const char *path, const uint8_t *data, size_t len);
+bool wr_images_finish(wr_image_reader_t *r);
+bool wr_images_local(wr_image_reader_t *r, wr_image_source_t source);
+bool wr_images_complete(wr_image_reader_t *r);
+wr_err_t wr_export_chapter(wr_client_t *client, const wr_book_t *book,
+                           const wr_chapter_t *chapter, const wr_reader_t *reader, wr_element_cb cb, bool offline);
+void wr_images_set_element_cb(wr_image_reader_t *r, wr_element_cb on_element);
+bool wr_images_register(wr_image_reader_t *r, const char *src, const char *alt,
+                        size_t offset, size_t *index);
+
+typedef struct wr_elements {
+    wr_image_reader_t *images;
+    wr_element_cb cb;
+    void *ctx;
+    size_t offset;
+    size_t text_len;
+    bool in_block;
+    int heading;
+    char attrs[4096];
+    size_t nattrs;
+    bool overflow;
+    bool lost_resource;
+} wr_elements_t;
+
+size_t wr_encode_utf8(uint32_t cp, char out[4]);
+bool wr_elements_text(wr_elements_t *s, const uint8_t *data, size_t n);
+bool wr_elements_boundary(wr_elements_t *s, const char *tag, bool closing);
+void wr_elements_attr(wr_elements_t *s, unsigned char ch);
+bool wr_elements_image(wr_elements_t *s, bool svg);
 
 #endif /* WR_INTERNAL_H */

@@ -9,6 +9,8 @@
 extern "C" {
 #endif
 
+typedef struct wr_client wr_client_t;
+
 /* ============================================================================
  * Error Codes
  * ========================================================================== */
@@ -103,6 +105,7 @@ typedef struct {
     int32_t progress_chapter_uid;
     int32_t progress_chapter_idx;
     int32_t progress_chapter_offset;
+    char cover[WR_MAX_COVER_URL_LEN];
 } wr_book_t;
 
 typedef struct {
@@ -112,6 +115,7 @@ typedef struct {
     int32_t word_count;
     bool paid;
     char title[WR_MAX_TITLE_LEN];
+    char tar[512]; /* Optional chapter image archive URL */
 } wr_chapter_t;
 
 typedef struct {

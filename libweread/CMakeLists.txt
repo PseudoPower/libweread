@@ -3,14 +3,23 @@
 #   2) Standard CMake project for Raspberry Pi / Linux / macOS
 
 set(WR_CORE_SRCS
-    src/wr_crypto.c
-    src/wr_json.c
-    src/wr_archive.c
-    src/wr_xhtml.c
-    src/wr_client.c
-    src/wr_auth.c
-    src/wr_shelf.c
-    src/wr_book.c
+    src/core/wr_client.c
+    src/core/wr_buffer.c
+    src/api/wr_http.c
+    src/api/wr_auth.c
+    src/api/wr_shelf.c
+    src/api/wr_book.c
+    src/storage/wr_cache.c
+    src/download/wr_chapter.c
+    src/download/wr_image.c
+    src/reader/wr_xhtml.c
+    src/reader/wr_element.c
+    src/epub/zip.c
+    src/epub/writer.c
+    src/epub/reader.c
+    src/utils/wr_archive.c
+    src/utils/wr_crypto.c
+    src/utils/wr_json.c
 )
 
 if(ESP_PLATFORM)
@@ -22,7 +31,7 @@ if(ESP_PLATFORM)
             include
             ports/esp32
         PRIV_INCLUDE_DIRS
-            src
+            src src/core
         REQUIRES
             esp_http_client
             mbedtls
@@ -52,7 +61,7 @@ target_include_directories(weread
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/core
 )
 target_link_libraries(weread PRIVATE ZLIB::ZLIB)
 target_compile_options(weread PRIVATE -Wall -Wextra -Wpedantic)
@@ -75,7 +84,7 @@ endif()
 if(WEREAD_BUILD_TESTS)
     enable_testing()
     add_executable(test_weread_core tests/test_core.c)
-    target_include_directories(test_weread_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_include_directories(test_weread_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
     target_link_libraries(test_weread_core PRIVATE weread ZLIB::ZLIB)
     target_compile_options(test_weread_core PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_weread_core COMMAND test_weread_core)

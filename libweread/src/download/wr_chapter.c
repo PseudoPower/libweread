@@ -1,127 +1,12 @@
 #include "wr_internal.h"
 
 /* ============================================================================
- * 1. Chapter Catalog (POST /book/chapterInfos)
+ * Chapter Download + Decrypt + Unpack (GET /book/chapterdownload)
  * ========================================================================== */
 
-typedef struct {
-    wr_chapter_cb cb;
-    void *user_ctx;
-    bool aborted;
-} chapter_iter_ctx_t;
-
-static bool on_chapter_elem(const wr_json_val_t *elem, size_t index, void *user_ctx) {
-    (void)index;
-    chapter_iter_ctx_t *ctx = (chapter_iter_ctx_t *)user_ctx;
-    if (elem->type != WR_JSON_OBJECT) return true;
-
-    wr_chapter_t ch;
-    memset(&ch, 0, sizeof(ch));
-
-    wr_json_val_t v;
-    if (wr_json_obj_get(elem, "chapterUid", &v)) wr_json_get_i32(&v, &ch.chapter_uid);
-    if (wr_json_obj_get(elem, "chapterIdx", &v)) wr_json_get_i32(&v, &ch.chapter_idx);
-    if (wr_json_obj_get(elem, "level", &v))      wr_json_get_i32(&v, &ch.level);
-    if (wr_json_obj_get(elem, "wordCount", &v))  wr_json_get_i32(&v, &ch.word_count);
-    if (wr_json_obj_get(elem, "paid", &v))       wr_json_get_bool(&v, &ch.paid);
-    if (wr_json_obj_get(elem, "title", &v))      wr_json_get_str(&v, ch.title, sizeof(ch.title));
-
-    if (ctx->cb && !ctx->cb(&ch, ctx->user_ctx)) {
-        ctx->aborted = true;
-        return false;
-    }
-    return true;
-}
-
-typedef struct {
-    wr_chapter_cb cb;
-    void *user_ctx;
-    int64_t *out_synckey;
-    bool aborted;
-    bool found_book;
-} chapter_data_iter_ctx_t;
-
-static bool on_chapter_book_elem(const wr_json_val_t *elem, size_t index, void *user_ctx) {
-    (void)index;
-    chapter_data_iter_ctx_t *ctx = (chapter_data_iter_ctx_t *)user_ctx;
-    if (elem->type != WR_JSON_OBJECT) return true;
-
-    ctx->found_book = true;
-    wr_json_val_t v;
-    if (ctx->out_synckey && wr_json_obj_get(elem, "synckey", &v)) {
-        wr_json_get_i64(&v, ctx->out_synckey);
-    }
-
-    wr_json_val_t list;
-    if ((wr_json_obj_get(elem, "updated", &list) ||
-         wr_json_obj_get(elem, "chapters", &list) ||
-         wr_json_obj_get(elem, "data", &list)) &&
-        list.type == WR_JSON_ARRAY) {
-        chapter_iter_ctx_t citer = { ctx->cb, ctx->user_ctx, false };
-        wr_json_array_foreach(&list, on_chapter_elem, &citer);
-        if (citer.aborted) {
-            ctx->aborted = true;
-            return false;
-        }
-    }
-    return false; /* only requested a single bookId */
-}
-
-wr_err_t wr_book_get_chapters(wr_client_t *client,
-                              const char *book_id,
-                              int64_t synckey,
-                              wr_chapter_cb on_chapter,
-                              void *user_ctx,
-                              int64_t *out_synckey) {
-    if (!client || !book_id || !book_id[0]) return WR_ERR_INVALID_ARG;
-
-    wr_buf_t req_json;
-    wr_buf_init(&req_json, &client->hal, 1024);
-    wr_buf_append_str(&req_json, "{\"bookIds\":[");
-    wr_json_write_escaped_str(&req_json, book_id);
-    char tail[64];
-    snprintf(tail, sizeof(tail), "],\"synckeys\":[%lld]}", (long long)synckey);
-    wr_buf_append_str(&req_json, tail);
-    if (!wr_buf_terminate(&req_json)) {
-        wr_buf_free(&req_json);
-        return WR_ERR_NOMEM;
-    }
-
-    wr_buf_t body;
-    wr_buf_init(&body, &client->hal, 2u * 1024u * 1024u);
-    wr_err_t rc = wr_http_request_json(client, WR_HTTP_POST, "/book/chapterInfos", true, true,
-                                       (const char *)req_json.data, 0, &body);
-    wr_buf_free(&req_json);
-    if (rc != WR_OK) {
-        wr_buf_free(&body);
-        return rc;
-    }
-
-    wr_json_val_t root, data_arr;
-    if (!wr_json_parse_root((const char *)body.data, body.len, &root) ||
-        root.type != WR_JSON_OBJECT) {
-        wr_buf_free(&body);
-        return WR_ERR_JSON;
-    }
-
-    wr_err_t final_rc = WR_OK;
-    if (wr_json_obj_get(&root, "data", &data_arr) && data_arr.type == WR_JSON_ARRAY) {
-        chapter_data_iter_ctx_t diter = { on_chapter, user_ctx, out_synckey, false, false };
-        wr_json_array_foreach(&data_arr, on_chapter_book_elem, &diter);
-        if (diter.aborted) final_rc = WR_ERR_ABORTED;
-    } else {
-        final_rc = WR_ERR_JSON;
-    }
-
-    wr_buf_free(&body);
-    return final_rc;
-}
-
-/* ============================================================================
- * 2. Chapter Download + Decrypt + Unpack (GET /book/chapterdownload)
- * ========================================================================== */
-
+#ifndef WR_CHAPTER_ARCHIVE_MAX_CAP
 #define WR_CHAPTER_ARCHIVE_MAX_CAP (4u * 1024u * 1024u)
+#endif
 
 typedef struct {
     char encrypt_key[256];
@@ -168,6 +53,8 @@ typedef struct {
     wr_data_cb on_output;
     void *user_ctx;
     size_t entries_emitted;
+    wr_image_reader_t *images;
+    bool started;
 } unpack_emit_ctx_t;
 
 static bool on_txt_tar_entry(const char *entry_name, const uint8_t *data, size_t len, void *user_ctx) {
@@ -184,18 +71,28 @@ static bool on_txt_tar_entry(const char *entry_name, const uint8_t *data, size_t
     return true;
 }
 
+static bool html_entry(const char *base) {
+    return wr_ends_with_ci(base, ".xhtml") || wr_ends_with_ci(base, ".html") || wr_ends_with_ci(base, ".htm");
+}
+
+static bool on_illustrated_chunk(const char *name, const uint8_t *data, size_t n, void *ctx) {
+    unpack_emit_ctx_t *emit = ctx;
+    if (!html_entry(basename_ptr(name))) {
+        wr_images_embedded(emit->images, name, data, n);
+        return true;
+    }
+    if (data && n) emit->started = true;
+    if (!data && emit->started) {
+        emit->entries_emitted++;
+        emit->started = false;
+    }
+    return wr_images_document(emit->images, name, data, n);
+}
+
 static bool on_epub_zip_entry(const char *entry_name, const uint8_t *data, size_t len, void *user_ctx) {
     unpack_emit_ctx_t *ctx = (unpack_emit_ctx_t *)user_ctx;
     const char *base = basename_ptr(entry_name);
-    if (wr_strcasecmp(base, "info.txt") == 0 || len == 0) {
-        return true;
-    }
-    if (!wr_ends_with_ci(base, ".xhtml") &&
-        !wr_ends_with_ci(base, ".html") &&
-        !wr_ends_with_ci(base, ".htm")) {
-        return true;
-    }
-
+    if (!len || !html_entry(base)) return true;
     strip_utf8_bom(&data, &len);
 
     if (ctx->strip_html) {
@@ -225,13 +122,13 @@ static bool body_looks_like_json_error(const uint8_t *data, size_t len) {
     return wr_json_obj_get(&root, "errcode", &v) || wr_json_obj_get(&root, "errCode", &v);
 }
 
-wr_err_t wr_book_download_chapter(wr_client_t *client,
-                                  const wr_book_t *book,
-                                  int32_t chapter_uid,
-                                  const wr_download_opts_t *opts,
-                                  wr_data_cb on_output,
-                                  void *user_ctx) {
-    if (!client || !book || !book->book_id[0] || !on_output) {
+typedef enum { READ_ONLINE, EXPORT_EPUB, SAVE_OFFLINE } chapter_mode_t;
+
+static wr_err_t download_chapter(wr_client_t *client, const wr_book_t *book,
+                                 int32_t chapter_uid, const wr_download_opts_t *opts,
+                                 wr_data_cb on_output, void *user_ctx, wr_image_reader_t *images, chapter_mode_t mode) {
+    wr_clear_last_error(client);
+    if (!client || !book || !book->book_id[0] || (!on_output && !images)) {
         return WR_ERR_INVALID_ARG;
     }
     if (!wr_client_is_logged_in(client)) {
@@ -275,12 +172,12 @@ wr_err_t wr_book_download_chapter(wr_client_t *client,
              "&stopAutoPayWhenBNE=1"
              "&preload=0"
              "&preview=%d"
-             "&offline=0",
+             "&offline=%d",
              book->book_id,
              chapters_param,
              (int)book->version,
              wr_format_to_str(fmt),
-             preview_only ? 1 : 0);
+             preview_only ? 1 : 0, mode == SAVE_OFFLINE);
 
     dl_capture_t cap;
     memset(&cap, 0, sizeof(cap));
@@ -326,14 +223,22 @@ wr_err_t wr_book_download_chapter(wr_client_t *client,
         break;
     }
 
+    client->last_err.http_status = resp.status_code;
     if (cap.raw_body.len == 0) {
         wr_buf_free(&cap.raw_body);
         return WR_ERR_ARCHIVE;
     }
 
+    /* Export is restricted to clear, full chapter responses. */
+    if (mode != READ_ONLINE && cap.encrypt_key[0]) {
+        wr_buf_free(&cap.raw_body);
+        return WR_ERR_CRYPTO;
+    }
+
     unpack_emit_ctx_t emit;
     memset(&emit, 0, sizeof(emit));
     emit.strip_html = strip_html;
+    emit.images = images;
     emit.on_output = on_output;
     emit.user_ctx = user_ctx;
 
@@ -353,9 +258,14 @@ wr_err_t wr_book_download_chapter(wr_client_t *client,
         if (strip_html) {
             wr_xhtml_cleaner_init(&emit.cleaner, on_output, user_ctx);
         }
-        rc = wr_archive_unpack_zip(&client->hal, cap.raw_body.data, cap.raw_body.len,
-                                   zip_pwd_len > 0 ? zip_pwd : NULL, zip_pwd_len,
-                                   on_epub_zip_entry, &emit);
+        const uint8_t *password = zip_pwd_len > 0 ? zip_pwd : NULL;
+        if (images) {
+            rc = wr_archive_stream_zip(&client->hal, cap.raw_body.data, cap.raw_body.len,
+                                       password, zip_pwd_len, on_illustrated_chunk, &emit);
+        } else {
+            rc = wr_archive_unpack_zip(&client->hal, cap.raw_body.data, cap.raw_body.len,
+                                       password, zip_pwd_len, on_epub_zip_entry, &emit);
+        }
         if (rc == WR_OK && strip_html) {
             if (!wr_xhtml_cleaner_finish(&emit.cleaner)) {
                 rc = WR_ERR_ABORTED;
@@ -367,5 +277,50 @@ wr_err_t wr_book_download_chapter(wr_client_t *client,
     if (rc == WR_OK && emit.entries_emitted == 0) {
         return WR_ERR_ARCHIVE;
     }
+    return rc;
+}
+
+wr_err_t wr_book_download_chapter(wr_client_t *client, const wr_book_t *book,
+                                  int32_t uid, const wr_download_opts_t *opts,
+                                  wr_data_cb on_output, void *ctx) {
+    return download_chapter(client, book, uid, opts, on_output, ctx, NULL, READ_ONLINE);
+}
+
+wr_err_t wr_book_read_illustrated(wr_client_t *client, const wr_book_t *book,
+                                 const wr_chapter_t *chapter, const wr_download_opts_t *opts,
+                                 const wr_reader_t *reader) {
+    return wr_book_read_elements(client, book, chapter, opts, reader, NULL);
+}
+
+wr_err_t wr_book_read_elements(wr_client_t *client, const wr_book_t *book,
+                               const wr_chapter_t *chapter, const wr_download_opts_t *opts,
+                               const wr_reader_t *reader, wr_element_cb on_element) {
+    if (!client || !book || !chapter || !reader || !reader->on_image ||
+        book->format != WR_FORMAT_EPUB) return WR_ERR_INVALID_ARG;
+    wr_image_reader_t *r = wr_images_new(client, book, chapter, opts, reader);
+    if (!r) return WR_ERR_NOMEM;
+    wr_images_set_element_cb(r, on_element);
+    wr_download_opts_t options = {0};
+    if (opts) options = *opts;
+    options.strip_html_to_text = false;
+    wr_err_t rc = download_chapter(client, book, chapter->chapter_uid, &options, NULL, NULL, r, READ_ONLINE);
+    if (rc == WR_OK && !wr_images_finish(r)) rc = WR_ERR_ABORTED;
+    wr_images_free(r);
+    return rc;
+}
+
+wr_err_t wr_export_chapter(wr_client_t *c, const wr_book_t *book, const wr_chapter_t *ch,
+                           const wr_reader_t *reader, wr_element_cb cb, bool offline) {
+    wr_download_opts_t opts = {0};
+    chapter_mode_t mode = offline ? SAVE_OFFLINE : EXPORT_EPUB;
+    if (book->format == WR_FORMAT_TXT)
+        return download_chapter(c, book, ch->chapter_uid, &opts, reader->on_text, reader->ctx, NULL, mode);
+    wr_image_reader_t *r = wr_images_new(c, book, ch, &opts, reader);
+    if (!r) return WR_ERR_NOMEM;
+    wr_images_set_element_cb(r, cb);
+    wr_err_t rc = download_chapter(c, book, ch->chapter_uid, &opts, NULL, NULL, r, mode);
+    if (rc == WR_OK && !wr_images_complete(r)) rc = WR_ERR_ARCHIVE;
+    if (rc == WR_OK && !wr_images_finish(r)) rc = WR_ERR_ABORTED;
+    wr_images_free(r);
     return rc;
 }

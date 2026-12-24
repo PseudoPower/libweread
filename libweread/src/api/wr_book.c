@@ -1,0 +1,121 @@
+#include "wr_internal.h"
+
+/* ============================================================================
+ * Chapter Catalog (POST /book/chapterInfos)
+ * ========================================================================== */
+
+typedef struct {
+    wr_chapter_cb cb;
+    void *user_ctx;
+    bool aborted;
+} chapter_iter_ctx_t;
+
+static bool on_chapter_elem(const wr_json_val_t *elem, size_t index, void *user_ctx) {
+    (void)index;
+    chapter_iter_ctx_t *ctx = (chapter_iter_ctx_t *)user_ctx;
+    if (elem->type != WR_JSON_OBJECT) return true;
+
+    wr_chapter_t ch;
+    memset(&ch, 0, sizeof(ch));
+
+    wr_json_val_t v;
+    if (wr_json_obj_get(elem, "chapterUid", &v)) wr_json_get_i32(&v, &ch.chapter_uid);
+    if (wr_json_obj_get(elem, "chapterIdx", &v)) wr_json_get_i32(&v, &ch.chapter_idx);
+    if (wr_json_obj_get(elem, "level", &v))      wr_json_get_i32(&v, &ch.level);
+    if (wr_json_obj_get(elem, "wordCount", &v))  wr_json_get_i32(&v, &ch.word_count);
+    if (wr_json_obj_get(elem, "paid", &v))       wr_json_get_bool(&v, &ch.paid);
+    if (wr_json_obj_get(elem, "title", &v))      wr_json_get_str(&v, ch.title, sizeof(ch.title));
+
+    if (wr_json_obj_get(elem, "tar", &v) && v.type == WR_JSON_STRING && v.len < sizeof(ch.tar))
+        wr_json_get_str(&v, ch.tar, sizeof(ch.tar));
+
+    if (ctx->cb && !ctx->cb(&ch, ctx->user_ctx)) {
+        ctx->aborted = true;
+        return false;
+    }
+    return true;
+}
+
+typedef struct {
+    wr_chapter_cb cb;
+    void *user_ctx;
+    int64_t *out_synckey;
+    bool aborted;
+    bool found_book;
+} chapter_data_iter_ctx_t;
+
+static bool on_chapter_book_elem(const wr_json_val_t *elem, size_t index, void *user_ctx) {
+    (void)index;
+    chapter_data_iter_ctx_t *ctx = (chapter_data_iter_ctx_t *)user_ctx;
+    if (elem->type != WR_JSON_OBJECT) return true;
+
+    ctx->found_book = true;
+    wr_json_val_t v;
+    if (ctx->out_synckey && wr_json_obj_get(elem, "synckey", &v)) {
+        wr_json_get_i64(&v, ctx->out_synckey);
+    }
+
+    wr_json_val_t list;
+    if ((wr_json_obj_get(elem, "updated", &list) ||
+         wr_json_obj_get(elem, "chapters", &list) ||
+         wr_json_obj_get(elem, "data", &list)) &&
+        list.type == WR_JSON_ARRAY) {
+        chapter_iter_ctx_t citer = { ctx->cb, ctx->user_ctx, false };
+        wr_json_array_foreach(&list, on_chapter_elem, &citer);
+        if (citer.aborted) {
+            ctx->aborted = true;
+            return false;
+        }
+    }
+    return false; /* only requested a single bookId */
+}
+
+wr_err_t wr_book_get_chapters(wr_client_t *client,
+                              const char *book_id,
+                              int64_t synckey,
+                              wr_chapter_cb on_chapter,
+                              void *user_ctx,
+                              int64_t *out_synckey) {
+    wr_clear_last_error(client);
+    if (!client || !book_id || !book_id[0]) return WR_ERR_INVALID_ARG;
+
+    wr_buf_t req_json;
+    wr_buf_init(&req_json, &client->hal, 1024);
+    wr_buf_append_str(&req_json, "{\"bookIds\":[");
+    wr_json_write_escaped_str(&req_json, book_id);
+    char tail[64];
+    snprintf(tail, sizeof(tail), "],\"synckeys\":[%lld]}", (long long)synckey);
+    wr_buf_append_str(&req_json, tail);
+    if (!wr_buf_terminate(&req_json)) {
+        wr_buf_free(&req_json);
+        return WR_ERR_NOMEM;
+    }
+
+    wr_buf_t body;
+    wr_buf_init(&body, &client->hal, 2u * 1024u * 1024u);
+    wr_err_t rc = wr_metadata_request(client, "/book/chapterInfos", (const char *)req_json.data, &body);
+    wr_buf_free(&req_json);
+    if (rc != WR_OK) {
+        wr_buf_free(&body);
+        return rc;
+    }
+
+    wr_json_val_t root, data_arr;
+    if (!wr_json_parse_root((const char *)body.data, body.len, &root) ||
+        root.type != WR_JSON_OBJECT) {
+        wr_buf_free(&body);
+        return WR_ERR_JSON;
+    }
+
+    wr_err_t final_rc = WR_OK;
+    if (wr_json_obj_get(&root, "data", &data_arr) && data_arr.type == WR_JSON_ARRAY) {
+        chapter_data_iter_ctx_t diter = { on_chapter, user_ctx, out_synckey, false, false };
+        wr_json_array_foreach(&data_arr, on_chapter_book_elem, &diter);
+        if (diter.aborted) final_rc = WR_ERR_ABORTED;
+    } else {
+        final_rc = WR_ERR_JSON;
+    }
+
+    wr_buf_free(&body);
+    return final_rc;
+}
