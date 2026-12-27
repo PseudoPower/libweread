@@ -1,7 +1,11 @@
 #include "wr_internal.h"
 
 #ifdef ESP_PLATFORM
+#if __has_include(<miniz.h>)
+#include <miniz.h>
+#else
 #include <rom/miniz.h>
+#endif
 #else
 #include <zlib.h>
 #endif

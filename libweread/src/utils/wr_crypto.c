@@ -3,8 +3,13 @@
 #include <stdlib.h>
 
 #ifdef ESP_PLATFORM
+#include <esp_idf_version.h>
+#if ESP_IDF_VERSION_MAJOR >= 6
+#include <psa/crypto.h>
+#else
 #include <mbedtls/aes.h>
 #include <mbedtls/sha256.h>
+#endif
 #endif
 
 /* ============================================================================
@@ -24,7 +29,7 @@ void wr_hex_lower(const uint8_t *in, size_t len, char *out_hex) {
  * SHA-256 (FIPS 180-4; hardware-accelerated via mbedTLS on ESP32-S3)
  * ========================================================================== */
 
-#ifdef ESP_PLATFORM
+#if defined(ESP_PLATFORM) && ESP_IDF_VERSION_MAJOR < 6
 
 void wr_sha256(const uint8_t *data, size_t len, uint8_t out_hash[32]) {
     mbedtls_sha256(data, len, out_hash, 0);
@@ -93,6 +98,13 @@ static void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
 }
 
 void wr_sha256(const uint8_t *data, size_t len, uint8_t out_hash[32]) {
+#ifdef ESP_PLATFORM
+    /* Cache keys must remain stable if PSA is temporarily unavailable. */
+    size_t written = 0;
+    if (psa_crypto_init() == PSA_SUCCESS &&
+        psa_hash_compute(PSA_ALG_SHA_256, data, len, out_hash, 32, &written) == PSA_SUCCESS && written == 32)
+        return;
+#endif
     uint32_t state[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
@@ -186,6 +198,47 @@ size_t wr_base64_decode(const char *b64, size_t b64_len, uint8_t *out, size_t ou
 
 #ifdef ESP_PLATFORM
 
+/* Use the same caller-supplied IV and block padding on both IDF API generations. */
+static bool wr_cbc_blocks(const uint8_t key[16], const uint8_t iv[16], const uint8_t *in,
+                          size_t len, uint8_t *out, bool encrypt) {
+#if ESP_IDF_VERSION_MAJOR >= 6
+    if (psa_crypto_init() != PSA_SUCCESS) return false;
+    psa_key_attributes_t attrs = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attrs, PSA_KEY_TYPE_AES);
+    psa_set_key_bits(&attrs, 128);
+    psa_set_key_usage_flags(&attrs, encrypt ? PSA_KEY_USAGE_ENCRYPT : PSA_KEY_USAGE_DECRYPT);
+    psa_set_key_algorithm(&attrs, PSA_ALG_CBC_NO_PADDING);
+    mbedtls_svc_key_id_t id = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_status_t status = psa_import_key(&attrs, key, 16, &id);
+    psa_reset_key_attributes(&attrs);
+    if (status != PSA_SUCCESS) return false;
+    psa_cipher_operation_t op = PSA_CIPHER_OPERATION_INIT;
+    size_t bytes = 0, final = 0;
+    uint8_t tail[16];
+    bool ok = (encrypt ? psa_cipher_encrypt_setup(&op, id, PSA_ALG_CBC_NO_PADDING)
+                       : psa_cipher_decrypt_setup(&op, id, PSA_ALG_CBC_NO_PADDING)) == PSA_SUCCESS &&
+              psa_cipher_set_iv(&op, iv, 16) == PSA_SUCCESS &&
+              psa_cipher_update(&op, in, len, out, len, &bytes) == PSA_SUCCESS &&
+              psa_cipher_finish(&op, tail, sizeof(tail), &final) == PSA_SUCCESS && bytes + final == len;
+    if (ok && final) memcpy(out + bytes, tail, final);
+    psa_cipher_abort(&op);
+    psa_destroy_key(id);
+    return ok;
+#else
+    mbedtls_aes_context ctx;
+    mbedtls_aes_init(&ctx);
+    uint8_t iv_copy[16];
+    memcpy(iv_copy, iv, 16);
+    int rc = encrypt ? mbedtls_aes_setkey_enc(&ctx, key, 128) : mbedtls_aes_setkey_dec(&ctx, key, 128);
+    if (rc == 0) {
+        rc = mbedtls_aes_crypt_cbc(&ctx, encrypt ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT,
+                                   len, iv_copy, in, out);
+    }
+    mbedtls_aes_free(&ctx);
+    return rc == 0;
+#endif
+}
+
 size_t wr_aes128_cbc_decrypt_pkcs7(const uint8_t key[16],
                                    const uint8_t iv[16],
                                    const uint8_t *in,
@@ -195,19 +248,7 @@ size_t wr_aes128_cbc_decrypt_pkcs7(const uint8_t key[16],
     if (!key || !iv || !in || !out || in_len == 0 || (in_len % 16u) != 0 || out_cap < in_len) {
         return (size_t)-1;
     }
-    mbedtls_aes_context ctx;
-    mbedtls_aes_init(&ctx);
-    uint8_t iv_copy[16];
-    memcpy(iv_copy, iv, 16);
-
-    int rc = mbedtls_aes_setkey_dec(&ctx, key, 128);
-    if (rc == 0) {
-        rc = mbedtls_aes_crypt_cbc(&ctx, MBEDTLS_AES_DECRYPT, in_len, iv_copy, in, out);
-    }
-    mbedtls_aes_free(&ctx);
-    if (rc != 0) {
-        return (size_t)-1;
-    }
+    if (!wr_cbc_blocks(key, iv, in, in_len, out, false)) return (size_t)-1;
 
     uint8_t pad = out[in_len - 1];
     if (pad == 0 || pad > 16 || pad > in_len) {
@@ -231,6 +272,7 @@ size_t wr_aes128_cbc_encrypt_pkcs7(const uint8_t key[16],
         return (size_t)-1;
     }
     size_t pad = 16u - (in_len % 16u);
+    if (in_len > SIZE_MAX - pad) return (size_t)-1;
     size_t total = in_len + pad;
     if (out_cap < total) {
         return (size_t)-1;
@@ -241,18 +283,9 @@ size_t wr_aes128_cbc_encrypt_pkcs7(const uint8_t key[16],
     if (in_len > 0) memcpy(tmp, in, in_len);
     memset(tmp + in_len, (int)pad, pad);
 
-    mbedtls_aes_context ctx;
-    mbedtls_aes_init(&ctx);
-    uint8_t iv_copy[16];
-    memcpy(iv_copy, iv, 16);
-
-    int rc = mbedtls_aes_setkey_enc(&ctx, key, 128);
-    if (rc == 0) {
-        rc = mbedtls_aes_crypt_cbc(&ctx, MBEDTLS_AES_ENCRYPT, total, iv_copy, tmp, out);
-    }
-    mbedtls_aes_free(&ctx);
+    bool ok = wr_cbc_blocks(key, iv, tmp, total, out, true);
     free(tmp);
-    return (rc == 0) ? total : (size_t)-1;
+    return ok ? total : (size_t)-1;
 }
 
 #else /* Portable C11 AES-128 */
@@ -446,6 +479,7 @@ size_t wr_aes128_cbc_encrypt_pkcs7(const uint8_t key[16],
         return (size_t)-1;
     }
     size_t pad = 16u - (in_len % 16u);
+    if (in_len > SIZE_MAX - pad) return (size_t)-1;
     size_t total = in_len + pad;
     if (out_cap < total) {
         return (size_t)-1;

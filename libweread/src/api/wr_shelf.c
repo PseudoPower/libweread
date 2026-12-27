@@ -77,6 +77,9 @@ wr_err_t wr_shelf_sync_ids(wr_client_t *client,
         shelf_id_iter_ctx_t iter = { on_id, user_ctx, false };
         wr_json_array_foreach(&v, on_shelf_id_elem, &iter);
         if (iter.aborted) final_rc = WR_ERR_ABORTED;
+    } else if (!synckey) {
+        /* An error envelope is not a successful empty full snapshot. */
+        final_rc = WR_ERR_JSON;
     }
 
     wr_buf_free(&body);
@@ -160,7 +163,8 @@ static bool on_book_elem(const wr_json_val_t *elem, size_t index, void *user_ctx
     return true;
 }
 
-static wr_err_t dispatch_books_from_root(const wr_json_val_t *root, wr_book_cb on_book, void *user_ctx) {
+static wr_err_t dispatch_books_from_root(const wr_json_val_t *root, wr_book_cb on_book,
+                                         void *user_ctx, bool full) {
     wr_json_val_t books, prog;
     const wr_json_val_t *prog_ptr = NULL;
     if (wr_json_obj_get(root, "bookProgress", &prog) && prog.type == WR_JSON_ARRAY) {
@@ -170,8 +174,9 @@ static wr_err_t dispatch_books_from_root(const wr_json_val_t *root, wr_book_cb o
         book_iter_ctx_t iter = { prog_ptr, on_book, user_ctx, false };
         wr_json_array_foreach(&books, on_book_elem, &iter);
         if (iter.aborted) return WR_ERR_ABORTED;
+        return WR_OK;
     }
-    return WR_OK;
+    return full ? WR_ERR_JSON : WR_OK;
 }
 
 /* ============================================================================
@@ -216,7 +221,7 @@ wr_err_t wr_shelf_fetch_books(wr_client_t *client,
         return WR_ERR_JSON;
     }
 
-    rc = dispatch_books_from_root(&root, on_book, user_ctx);
+    rc = dispatch_books_from_root(&root, on_book, user_ctx, true);
     wr_buf_free(&body);
     return rc;
 }
@@ -255,7 +260,7 @@ wr_err_t wr_shelf_sync_full(wr_client_t *client,
         wr_json_get_i64(&v, out_synckey);
     }
 
-    rc = dispatch_books_from_root(&root, on_book, user_ctx);
+    rc = dispatch_books_from_root(&root, on_book, user_ctx, synckey == 0);
     wr_buf_free(&body);
     return rc;
 }

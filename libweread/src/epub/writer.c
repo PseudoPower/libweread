@@ -173,7 +173,7 @@ static bool entry(ep_zip_t *z, const char *name, const char *body) {
 
 static wr_err_t init(wr_epub_writer_t *w) {
     ep_zip_t *z = &w->zip;
-    char path[WR_PATH_CAP];
+    char path[WR_PATH_CAP + sizeof(".toc") - 1];
     if (wr_epub_path(w->c, &w->book, path, sizeof(path)) != WR_OK || !ep_open(z, path))
         return WR_ERR_STORAGE;
     snprintf(path, sizeof(path), "%s.toc", z->output.path);
@@ -398,7 +398,7 @@ static bool documents(wr_epub_writer_t *w) {
 }
 
 static bool dispose(wr_epub_writer_t *w, bool commit) {
-    char path[WR_PATH_CAP];
+    char path[WR_PATH_CAP + sizeof(".toc") - 1];
     if (w->toc) {
         if (fclose(w->toc)) commit = false;
         snprintf(path, sizeof(path), "%s.toc", w->zip.output.path);

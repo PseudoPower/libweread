@@ -183,7 +183,7 @@ static bool verify(ep_zip_t *z) {
 bool ep_close(ep_zip_t *z, bool commit) {
     bool ok = commit && seal(z) && verify(z);
     if (z->dir) {
-        char name[WR_PATH_CAP];
+        char name[WR_PATH_CAP + sizeof(".dir") - 1];
         snprintf(name, sizeof(name), "%s.dir", z->output.path);
         if (fclose(z->dir)) ok = false;
         remove(name);

@@ -1,6 +1,6 @@
 # libweread
 
-轻量级、跨平台的微信读书墨水屏协议 C11 核心库，面向 **ESP32-S3（ESP-IDF 5.x）** 与 **树莓派 / Linux / macOS（POSIX）**。
+轻量级、跨平台的微信读书墨水屏协议 C11 核心库，面向 **ESP32-S3（ESP-IDF 5.x）、ESP32-S31（ESP-IDF 6.1）** 与 **树莓派 / Linux / macOS（POSIX）**。
 
 MVP 功能覆盖：
 - 微信扫码登录（`/wxticket` -> `open.weixin.qq.com` -> `long.open.weixin.qq.com` -> `/login`）与 `refreshToken` 自动续期（透明处理 `HTTP 401` / `-2012`）
@@ -17,7 +17,7 @@ MVP 功能覆盖：
 ```text
 libweread/
 ├── CMakeLists.txt              # 双模式：ESP-IDF 组件 & 标准 CMake
-├── idf_component.yml           # ESP-IDF 组件清单 (esp32s3)
+├── idf_component.yml           # ESP-IDF 组件清单 (esp32s3, esp32s31)
 ├── include/weread/
 │   ├── weread_types.h          # 错误码、领域结构体、流式回调类型
 │   ├── weread_hal.h            # 平台抽象层 (HTTP / KV / 时钟 / 随机数 / 内存)
@@ -35,7 +35,7 @@ libweread/
 │   └── utils/                  # 归档格式、协议编码、JSON 工具
 ├── ports/
 │   ├── posix/                  # macOS / 树莓派 / Linux (libcurl + 文件 KV)
-│   └── esp32/                  # ESP32-S3 (esp_http_client + NVS + PSRAM 分配器)
+│   └── esp32/                  # ESP32-S3 / S31 (esp_http_client + NVS + PSRAM 分配器)
 ├── examples/cli_reader/        # 桌面 / 树莓派联调 CLI
 └── tests/test_core.c           # 全离线单元测试 + Mock HAL 端到端测试
 ```
@@ -69,7 +69,7 @@ ctest --test-dir build --output-on-failure
 ./build/weread_cli read <bookId> <chapterUid> --format epub --version <version>
 ```
 
-## 集成到 ESP32-S3（ESP-IDF 5.x）
+## 集成到 ESP32-S3 或 ESP32-S31
 
 将 `libweread` 目录放到项目的 `components/libweread/` 下即可（`CMakeLists.txt` 会自动检测 `ESP_PLATFORM` 并注册为 ESP-IDF 组件）：
 
@@ -85,8 +85,14 @@ wr_hal_t hal;
 wr_hal_esp32_fill(esp_hal, &hal);
 
 wr_client_t *client = wr_client_create(&hal, NULL);
-// 使用 wr_auth_* / wr_shelf_* / wr_book_* ...
+// 在同一工作任务中使用 wr_auth_* / wr_shelf_* / wr_book_* ...
+wr_client_destroy(client);
+wr_hal_esp32_destroy(esp_hal);
 ```
+
+在 ESP-IDF 中启用 TLS 根证书包。使用零初始化的 HAL 配置，在内部 RAM 栈的任务串行执行 NVS 操作。设备标识和会话会从 NVS 自动恢复，退出调用 `wr_client_logout_local()`。NVS 的静态加密由宿主固件配置。
+
+ESP-IDF 6 使用 PSA API。可选 `cancelled` 回调允许提前结束传输，`socket_changed` 会在建立连接后报告套接字，在清理前报告 -1。调用方可在持锁核对套接字后用 `shutdown` 打断长轮询，连接的关闭和释放始终由发起请求的任务负责。固件可通过 `wr_book_cover_key()` 获取封面缓存键，离线只保存该键并调用 `wr_image_read()`，避免写入签名 URL。
 
 ## 图文阅读与本地缓存
 

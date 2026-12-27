@@ -183,13 +183,19 @@ static wr_err_t fetch(wr_client_t *c, const char *url, const char *key, bool tar
     return WR_ERR_HTTP;
 }
 
+bool wr_book_cover_key(const wr_book_t *book, char key[WR_IMAGE_KEY_LEN]) {
+    if (!book || !key || !book->cover[0]) return false;
+    char id[512];
+    snprintf(id, sizeof(id), "cover|%s|%ld|%s", book->book_id, (long)book->version, book->cover);
+    wr_cache_key(id, key);
+    return true;
+}
+
 wr_err_t wr_book_cover(wr_client_t *c, const wr_book_t *book, char key[WR_IMAGE_KEY_LEN]) {
     if (!c || !book || !key || !book->cover[0]) return WR_ERR_INVALID_ARG;
     if (!wr_client_is_logged_in(c)) return WR_ERR_NOT_LOGGED_IN;
     wr_clear_last_error(c);
-    char id[512];
-    snprintf(id, sizeof(id), "cover|%s|%ld|%s", book->book_id, (long)book->version, book->cover);
-    wr_cache_key(id, key);
+    if (!wr_book_cover_key(book, key)) return WR_ERR_INVALID_ARG;
     if (cached(c, key)) return WR_OK;
     /* HttpsPicture.replaceCover in the Java client migrates the legacy CDN. */
     const char *legacy = "http://wfqqreader.3g.qq.com/";

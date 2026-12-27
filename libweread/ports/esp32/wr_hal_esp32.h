@@ -12,6 +12,12 @@ typedef struct wr_hal_esp32 wr_hal_esp32_t;
 typedef struct {
     const char *nvs_namespace; /* NULL -> default "weread" */
     bool use_psram;            /* Route dynamic buffers to PSRAM (MALLOC_CAP_SPIRAM) when available */
+    /* Optional. The worker owns the client. Other tasks may only request
+     * cancellation or shut down a registered socket, never close/free it.
+     * The -1 notification precedes cleanup (socket reporting needs IDF 6). */
+    void *request_ctx;
+    bool (*cancelled)(void *ctx);
+    void (*socket_changed)(void *ctx, int fd);
 } wr_hal_esp32_cfg_t;
 
 /*

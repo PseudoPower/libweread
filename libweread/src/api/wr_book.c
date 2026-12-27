@@ -42,6 +42,7 @@ typedef struct {
     int64_t *out_synckey;
     bool aborted;
     bool found_book;
+    const char *book_id;
 } chapter_data_iter_ctx_t;
 
 static bool on_chapter_book_elem(const wr_json_val_t *elem, size_t index, void *user_ctx) {
@@ -49,8 +50,11 @@ static bool on_chapter_book_elem(const wr_json_val_t *elem, size_t index, void *
     chapter_data_iter_ctx_t *ctx = (chapter_data_iter_ctx_t *)user_ctx;
     if (elem->type != WR_JSON_OBJECT) return true;
 
-    ctx->found_book = true;
     wr_json_val_t v;
+    if (wr_json_obj_get(elem, "bookId", &v)) {
+        char id[WR_MAX_BOOK_ID_LEN];
+        if (!wr_json_get_str(&v, id, sizeof(id)) || strcmp(id, ctx->book_id)) return true;
+    }
     if (ctx->out_synckey && wr_json_obj_get(elem, "synckey", &v)) {
         wr_json_get_i64(&v, ctx->out_synckey);
     }
@@ -60,6 +64,7 @@ static bool on_chapter_book_elem(const wr_json_val_t *elem, size_t index, void *
          wr_json_obj_get(elem, "chapters", &list) ||
          wr_json_obj_get(elem, "data", &list)) &&
         list.type == WR_JSON_ARRAY) {
+        ctx->found_book = true;
         chapter_iter_ctx_t citer = { ctx->cb, ctx->user_ctx, false };
         wr_json_array_foreach(&list, on_chapter_elem, &citer);
         if (citer.aborted) {
@@ -109,9 +114,10 @@ wr_err_t wr_book_get_chapters(wr_client_t *client,
 
     wr_err_t final_rc = WR_OK;
     if (wr_json_obj_get(&root, "data", &data_arr) && data_arr.type == WR_JSON_ARRAY) {
-        chapter_data_iter_ctx_t diter = { on_chapter, user_ctx, out_synckey, false, false };
+        chapter_data_iter_ctx_t diter = { on_chapter, user_ctx, out_synckey, false, false, book_id };
         wr_json_array_foreach(&data_arr, on_chapter_book_elem, &diter);
         if (diter.aborted) final_rc = WR_ERR_ABORTED;
+        else if (!synckey && !diter.found_book) final_rc = WR_ERR_JSON;
     } else {
         final_rc = WR_ERR_JSON;
     }

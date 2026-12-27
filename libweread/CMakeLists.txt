@@ -37,8 +37,10 @@ if(ESP_PLATFORM)
             mbedtls
             nvs_flash
             esp-tls
+            esp_timer
+            esp_rom
     )
-    target_compile_options(${COMPONENT_LIB} PRIVATE -std=c11 -Wall -Wextra)
+    target_compile_options(${COMPONENT_LIB} PRIVATE -std=gnu11 -Wall -Wextra)
     return()
 endif()
 

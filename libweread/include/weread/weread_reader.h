@@ -74,6 +74,9 @@ wr_err_t wr_book_read_illustrated(wr_client_t *client, const wr_book_t *book,
 wr_err_t wr_book_read_elements(wr_client_t *client, const wr_book_t *book,
                                const wr_chapter_t *chapter, const wr_download_opts_t *opts,
                                const wr_reader_t *reader, wr_element_cb on_element);
+/* Stable lookup key for displaying an already cached cover offline.
+ * No I/O. Store this key rather than a potentially signed URL in a snapshot. */
+bool wr_book_cover_key(const wr_book_t *book, char key[WR_IMAGE_KEY_LEN]);
 wr_err_t wr_book_cover(wr_client_t *client, const wr_book_t *book, char key[WR_IMAGE_KEY_LEN]);
 wr_err_t wr_image_read(wr_client_t *client, const char *key, wr_data_cb on_data, void *ctx);
 

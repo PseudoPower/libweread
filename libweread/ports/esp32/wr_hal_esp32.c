@@ -6,6 +6,10 @@
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
+#include <esp_idf_version.h>
+#include <esp_timer.h>
+#include <limits.h>
+#include <stdio.h>
 #include <esp_random.h>
 #include <nvs.h>
 #include <stdlib.h>
@@ -15,6 +19,9 @@
 struct wr_hal_esp32 {
     char nvs_ns[16]; /* NVS namespace max 15 chars + NUL */
     bool use_psram;
+    void *request_ctx;
+    bool (*cancelled)(void *);
+    void (*socket_changed)(void *, int);
 };
 
 /* ============================================================================
@@ -23,36 +30,20 @@ struct wr_hal_esp32 {
 
 typedef struct {
     wr_http_on_header_cb on_header;
-    wr_http_on_body_cb on_body;
     void *cb_ctx;
-    bool aborted;
 } esp_http_cb_ctx_t;
 
 static esp_err_t esp_http_event_handler(esp_http_client_event_t *evt) {
-    esp_http_cb_ctx_t *ctx = (esp_http_cb_ctx_t *)evt->user_data;
-    if (!ctx) return ESP_OK;
-
-    switch (evt->event_id) {
-        case HTTP_EVENT_ON_HEADER:
-            if (ctx->on_header && evt->header_key && evt->header_value) {
-                ctx->on_header(evt->header_key, evt->header_value, ctx->cb_ctx);
-            }
-            break;
-
-        case HTTP_EVENT_ON_DATA:
-            if (ctx->aborted) return ESP_FAIL;
-            if (ctx->on_body && evt->data && evt->data_len > 0) {
-                if (!ctx->on_body((const uint8_t *)evt->data, (size_t)evt->data_len, ctx->cb_ctx)) {
-                    ctx->aborted = true;
-                    return ESP_FAIL;
-                }
-            }
-            break;
-
-        default:
-            break;
+    esp_http_cb_ctx_t *ctx = evt->user_data;
+    if (evt->event_id == HTTP_EVENT_ON_HEADER && ctx && ctx->on_header &&
+        evt->header_key && evt->header_value) {
+        ctx->on_header(evt->header_key, evt->header_value, ctx->cb_ctx);
     }
     return ESP_OK;
+}
+
+static bool cancelled(const wr_hal_esp32_t *p) {
+    return p->cancelled && p->cancelled(p->request_ctx);
 }
 
 static wr_err_t esp32_http_request(void *ctx,
@@ -61,44 +52,89 @@ static wr_err_t esp32_http_request(void *ctx,
                                    wr_http_on_body_cb on_body,
                                    void *cb_ctx,
                                    wr_http_resp_t *resp) {
-    (void)ctx;
-    if (!req || !req->url || !resp) return WR_ERR_INVALID_ARG;
+    wr_hal_esp32_t *p = ctx;
+    if (!p || !req || !req->url || !resp || req->body_len > INT_MAX ||
+        (req->body_len && !req->body) || strncmp(req->url, "https://", 8)) return WR_ERR_INVALID_ARG;
     resp->status_code = 0;
+    if (cancelled(p)) return WR_ERR_ABORTED;
 
-    esp_http_cb_ctx_t cb = { on_header, on_body, cb_ctx, false };
-
-    esp_http_client_config_t cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.url = req->url;
-    cfg.disable_auto_redirect = req->no_redirect;
-    cfg.method = (req->method == WR_HTTP_POST) ? HTTP_METHOD_POST : HTTP_METHOD_GET;
-    cfg.timeout_ms = (req->timeout_ms > 0) ? (int)req->timeout_ms : 15000;
-    cfg.buffer_size = 4096;
-    cfg.buffer_size_tx = 2048;
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    cfg.event_handler = esp_http_event_handler;
-    cfg.user_data = &cb;
-
+    const int timeout = req->timeout_ms && req->timeout_ms <= INT_MAX ? (int)req->timeout_ms : 15000;
+    const int64_t deadline = esp_timer_get_time() + (int64_t)timeout * 1000;
+    esp_http_cb_ctx_t cb = { on_header, cb_ctx };
+    esp_http_client_config_t cfg = {
+        .url = req->url,
+        .disable_auto_redirect = true, /* redirect policy belongs to the core */
+        .method = req->method == WR_HTTP_POST ? HTTP_METHOD_POST : HTTP_METHOD_GET,
+        .timeout_ms = timeout < 10000 ? timeout : 10000,
+        .buffer_size = 4096,
+        .buffer_size_tx = 2048,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .event_handler = esp_http_event_handler,
+        .user_data = &cb,
+    };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) return WR_ERR_NOMEM;
+    wr_err_t rc = WR_ERR_HTTP;
+    char *buffer = NULL;
+    for (size_t i = 0; i < req->header_count; i++) {
+        if (!req->headers[i].name || !req->headers[i].value ||
+            esp_http_client_set_header(client, req->headers[i].name, req->headers[i].value) != ESP_OK)
+            goto done;
+    }
 
-    for (size_t i = 0; i < req->header_count; ++i) {
-        if (req->headers[i].name && req->headers[i].value) {
-            esp_http_client_set_header(client, req->headers[i].name, req->headers[i].value);
+    /* perform() handles 401 as HTTP authentication and can swallow the
+     * response needed for token refresh. Stream the original status/body. */
+    if (esp_http_client_open(client, (int)req->body_len) != ESP_OK) goto done;
+#if ESP_IDF_VERSION_MAJOR >= 6
+    if (p->socket_changed) p->socket_changed(p->request_ctx, esp_http_client_get_socket(client));
+#endif
+    for (size_t sent = 0; sent < req->body_len;) {
+        if (cancelled(p) || esp_timer_get_time() >= deadline) goto done;
+        int n = esp_http_client_write(client, (const char *)req->body + sent, (int)(req->body_len - sent));
+        if (n <= 0) goto done;
+        sent += n;
+    }
+    int64_t left = (deadline - esp_timer_get_time()) / 1000;
+    if (cancelled(p) || left <= 0 || esp_http_client_set_timeout_ms(client, (int)left) != ESP_OK) goto done;
+    int64_t length = esp_http_client_fetch_headers(client);
+    if (length < 0) goto done;
+    resp->status_code = esp_http_client_get_status_code(client);
+    if (resp->status_code <= 0) goto done;
+    if (resp->status_code == 204 || resp->status_code == 304 ||
+        (resp->status_code >= 300 && resp->status_code < 400 && req->no_redirect)) {
+        rc = WR_OK;
+        goto done;
+    }
+    buffer = malloc(2048);
+    if (!buffer) {
+        rc = WR_ERR_NOMEM;
+        goto done;
+    }
+    int64_t received = 0;
+    for (;;) {
+        left = (deadline - esp_timer_get_time()) / 1000;
+        if (cancelled(p) || left <= 0 || esp_http_client_set_timeout_ms(client, (int)left) != ESP_OK) break;
+        int n = esp_http_client_read(client, buffer, 2048);
+        if (n <= 0) {
+            if ((n == 0 && esp_http_client_is_complete_data_received(client) &&
+                 (length == 0 || received == length)) || (resp->status_code == 401 && !received)) rc = WR_OK;
+            break;
+        }
+        received += n;
+        if (on_body && !on_body((const uint8_t *)buffer, (size_t)n, cb_ctx)) {
+            rc = WR_ERR_ABORTED;
+            break;
+        }
+        if (length > 0 && received == length && esp_http_client_is_complete_data_received(client)) {
+            rc = WR_OK;
+            break;
         }
     }
-
-    if (req->method == WR_HTTP_POST && req->body && req->body_len > 0) {
-        esp_http_client_set_post_field(client, (const char *)req->body, (int)req->body_len);
-    }
-
-    esp_err_t err = esp_http_client_perform(client);
-    resp->status_code = esp_http_client_get_status_code(client);
+done:
+    if (p->socket_changed) p->socket_changed(p->request_ctx, -1);
+    free(buffer);
     esp_http_client_cleanup(client);
-
-    if (cb.aborted) return WR_ERR_ABORTED;
-    if (err != ESP_OK) return WR_ERR_HTTP;
-    return WR_OK;
+    return cancelled(p) ? WR_ERR_ABORTED : rc;
 }
 
 /* ============================================================================
@@ -210,6 +246,11 @@ wr_hal_esp32_t *wr_hal_esp32_create(const wr_hal_esp32_cfg_t *cfg) {
     const char *ns = (cfg && cfg->nvs_namespace && cfg->nvs_namespace[0]) ? cfg->nvs_namespace : "weread";
     snprintf(p->nvs_ns, sizeof(p->nvs_ns), "%s", ns);
     p->use_psram = cfg ? cfg->use_psram : true;
+    if (cfg) {
+        p->request_ctx = cfg->request_ctx;
+        p->cancelled = cfg->cancelled;
+        p->socket_changed = cfg->socket_changed;
+    }
     return p;
 }
 
