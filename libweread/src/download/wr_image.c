@@ -42,6 +42,7 @@ static bool allowed_url(const char *url) {
         "https://oss.weread.qq.com/", "https://download.weread.qq.com/",
         "https://wfqqreader-1252317822.image.myqcloud.com/",
         "https://wfqqreader-1252317822.picsh.myqcloud.com/",
+        "https://weread-1258476243.file.myqcloud.com/",
         "https://bookcover.yuewen.com/", "https://mmbiz.qpic.cn/", "https://static.reader.qq.com/"
     };
     for (const unsigned char *p = (const unsigned char *)url; *p; p++) {

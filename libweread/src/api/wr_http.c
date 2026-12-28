@@ -1,6 +1,10 @@
 #include "wr_internal.h"
 
 #define WR_USER_AGENT          "WeRead/2.1.2 WRBrand/other Dalvik/2.1.0 (Linux; U; Android 12)"
+/* Without "wr_eink" in User-Agent, /shelf/sync hides user-uploaded CB_* books
+ * when appver < 4.8.0. Keep User-Agent and /login appver unchanged so existing
+ * sessions stay valid and token refresh does not trigger -2041 captcha. */
+#define WR_SHELF_SYNC_APP_VER  "8.3.0.10164151"
 
 #define WR_JSON_RESP_MAX_CAP   (4u * 1024u * 1024u)
 
@@ -23,17 +27,39 @@ static void build_url(const wr_client_t *c, const char *path_or_url, char *out, 
     }
 }
 
+static bool is_shelf_sync_path(const char *path_or_url) {
+    if (!path_or_url) return false;
+    const char *p = path_or_url;
+    if (strncmp(p, "http://", 7) == 0 || strncmp(p, "https://", 8) == 0) {
+        p = strstr(p, "://");
+        p = p ? strchr(p + 3, '/') : NULL;
+        if (!p) return false;
+    }
+    if (*p == '/') p++;
+    if (strncmp(p, "shelf/sync", 10) != 0) return false;
+    return p[10] == '\0' || p[10] == '?';
+}
+
+static bool appver_supports_uploads(const char *ver) {
+    if (!ver) return false;
+    unsigned major = 0, minor = 0;
+    if (sscanf(ver, "%u.%u", &major, &minor) < 2) return false;
+    return major > 4u || (major == 4u && minor >= 8u);
+}
+
 static size_t build_headers(const wr_client_t *c,
                             bool is_weread_api,
                             bool need_auth,
                             bool has_json_body,
+                            const char *app_ver_override,
                             char channel_buf[16],
                             wr_http_header_t headers[10]) {
     size_t n = 0;
+    const char *app_ver = (app_ver_override && app_ver_override[0]) ? app_ver_override : c->app_ver;
     headers[n++] = (wr_http_header_t){ "User-Agent", WR_USER_AGENT };
     if (is_weread_api) {
         snprintf(channel_buf, 16, "%d", c->channel_id);
-        headers[n++] = (wr_http_header_t){ "appver", c->app_ver };
+        headers[n++] = (wr_http_header_t){ "appver", app_ver };
         headers[n++] = (wr_http_header_t){ "basever", c->app_ver };
         headers[n++] = (wr_http_header_t){ "osver", c->os_ver };
         headers[n++] = (wr_http_header_t){ "baseapi", "31" };
@@ -148,7 +174,13 @@ wr_err_t wr_http_request_json(wr_client_t *c,
 
         char channel_buf[16];
         wr_http_header_t headers[10];
-        size_t hcount = build_headers(c, is_weread_api, need_auth, json_body != NULL, channel_buf, headers);
+        const char *app_ver_override = NULL;
+        if (is_weread_api && method == WR_HTTP_GET &&
+            is_shelf_sync_path(path_or_url) && !appver_supports_uploads(c->app_ver)) {
+            app_ver_override = WR_SHELF_SYNC_APP_VER;
+        }
+        size_t hcount = build_headers(c, is_weread_api, need_auth, json_body != NULL,
+                                      app_ver_override, channel_buf, headers);
 
         wr_http_req_t req;
         memset(&req, 0, sizeof(req));
@@ -218,7 +250,7 @@ wr_err_t wr_http_request_stream(wr_client_t *c,
 
     char channel_buf[16];
     wr_http_header_t headers[10];
-    size_t hcount = build_headers(c, true, need_auth, false, channel_buf, headers);
+    size_t hcount = build_headers(c, true, need_auth, false, NULL, channel_buf, headers);
 
     wr_http_req_t req;
     memset(&req, 0, sizeof(req));
@@ -244,7 +276,7 @@ wr_err_t wr_http_get_resource(wr_client_t *c, const char *url, bool chapter_tar,
     if (chapter_tar && !strncmp(url, endpoint, sizeof(endpoint) - 1) &&
         !strstr(url, "/../") && !strchr(url, '\\')) {
         if (!wr_client_is_logged_in(c)) return WR_ERR_NOT_LOGGED_IN;
-        req.header_count = build_headers(c, true, true, false, channel, headers);
+        req.header_count = build_headers(c, true, true, false, NULL, channel, headers);
         req.headers = headers;
     }
     return c->hal.http_request(c->hal.ctx, &req, on_header, on_body, ctx, resp);

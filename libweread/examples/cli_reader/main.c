@@ -127,6 +127,7 @@ typedef struct {
 } id_vec_t;
 
 static bool on_shelf_id(const wr_shelf_id_t *item, void *user_ctx) {
+    if (item->type != 0) return true;
     id_vec_t *v = (id_vec_t *)user_ctx;
     if (v->count == v->cap) {
         size_t ncap = (v->cap == 0) ? 32 : v->cap * 2;

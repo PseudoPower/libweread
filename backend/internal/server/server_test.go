@@ -293,3 +293,33 @@ func TestQRResponseEscapesAndFailureStage(t *testing.T) {
 		})
 	}
 }
+
+func TestShelfFiltersLectures(t *testing.T) {
+	var syncbookReq string
+	mock := func(target string, body []byte) (int, []byte) {
+		u, _ := url.Parse(target)
+		switch u.Path {
+		case "/wxticket":
+			return 200, []byte(`{"timeStamp":"12345","signature":"sig"}`)
+		case "/connect/sdk/qrconnect":
+			return 200, []byte(`{"errcode":0,"uuid":"u","qrcode":{"qrcodebase64":"iVBORw0KGgo="}}`)
+		case "/connect/l/qrconnect":
+			return 200, []byte(`{"wx_errcode":405,"wx_code":"c"}`)
+		case "/login":
+			return 200, []byte(`{"vid":123,"name":"测试","accessToken":"tok","refreshToken":"ref"}`)
+		case "/shelf/sync":
+			return 200, []byte(`{"synckey":9,"bookCount":2,"bookIds":[{"bookId":"CB_upload","type":0},{"bookId":"L999","type":1}]}`)
+		case "/shelf/syncbook":
+			syncbookReq = string(body)
+			return 200, []byte(`{"books":[{"bookId":"CB_upload","title":"自传文本","author":"","format":"txt","version":0,"chapterSize":0,"cover":"https://weread-1258476243.file.myqcloud.com/app/assets/bookcover/book_cover_default_imported_eink.png"}],"bookProgress":[]}`)
+		}
+		return demo.Request(target, body)
+	}
+	s, h := setup(t, false, mock)
+	check(t, h, "POST", "/api/auth/start", 200, "live")
+	waitPhase(t, s, "ready")
+	body := check(t, h, "GET", "/api/shelf", 200, "CB_upload")
+	if strings.Contains(syncbookReq, "L999") || strings.Contains(body, "L999") {
+		t.Fatalf("lecture entry leaked: req=%s body=%s", syncbookReq, body)
+	}
+}

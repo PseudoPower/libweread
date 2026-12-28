@@ -558,6 +558,11 @@ static wr_err_t mock_http(void *ctx,
         return WR_OK;
     }
     if (strstr(req->url, "/login")) {
+        const char *av = find_req_header(req, "appver");
+        const char *bv = find_req_header(req, "basever");
+        if (!av || strcmp(av, "2.1.2.10245900") != 0 || !bv || strcmp(bv, "2.1.2.10245900") != 0) {
+            return WR_ERR_HTTP;
+        }
         wr_json_val_t login, field;
         char name[64];
         if (!wr_json_parse_root((const char *)req->body, req->body_len, &login) ||
@@ -576,7 +581,12 @@ static wr_err_t mock_http(void *ctx,
         return WR_OK;
     }
     if (strstr(req->url, "/shelf/sync?synckey=") && strstr(req->url, "onlyBookid=1")) {
-        const char *j = "{\"synckey\":101,\"bookCount\":2,\"bookIds\":[{\"bookId\":\"B001\",\"type\":0},{\"bookId\":\"B002\",\"type\":0}]}";
+        const char *av = find_req_header(req, "appver");
+        const char *bv = find_req_header(req, "basever");
+        if (!av || strcmp(av, "8.3.0.10164151") != 0 || !bv || strcmp(bv, "2.1.2.10245900") != 0) {
+            return WR_ERR_HTTP;
+        }
+        const char *j = "{\"synckey\":101,\"bookCount\":2,\"bookIds\":[{\"bookId\":\"B001\",\"type\":0},{\"bookId\":\"B002\",\"type\":0},{\"bookId\":\"L001\",\"type\":1}]}";
         on_body((const uint8_t *)j, strlen(j), cb_ctx);
         return WR_OK;
     }
@@ -591,6 +601,10 @@ static wr_err_t mock_http(void *ctx,
         return WR_OK;
     }
     if (strstr(req->url, "/shelf/syncbook")) {
+        const char *av = find_req_header(req, "appver");
+        if (!av || strcmp(av, "2.1.2.10245900") != 0) {
+            return WR_ERR_HTTP;
+        }
         m->syncbook_calls++;
         const char *tok = find_req_header(req, "accessToken");
         if (tok && strcmp(tok, "tok_old_1") == 0) {
@@ -774,7 +788,9 @@ static void test_e2e_mock_hal(void) {
     ASSERT_EQ_INT(wr_shelf_sync_ids(c, 0, cap_shelf_id, &id_cap, &sk, &bcnt), WR_OK);
     ASSERT_EQ_INT(sk, 101);
     ASSERT_EQ_INT(bcnt, 2);
-    ASSERT_EQ_INT(id_cap.count, 2);
+    ASSERT_EQ_INT(id_cap.count, 3);
+    ASSERT_EQ_INT(id_cap.items[0].type, 0);
+    ASSERT_EQ_INT(id_cap.items[2].type, 1);
 
     const char *req_ids[2] = { id_cap.items[0].book_id, id_cap.items[1].book_id };
     books_cap_t bcap = {0};
@@ -903,6 +919,7 @@ static wr_err_t image_http(void *ctx, const wr_http_req_t *req, wr_http_on_heade
     m->valid_request = req->method == WR_HTTP_GET && req->no_redirect &&
                        !req->header_count && !req->body_len &&
                        (!strcmp(req->url, "https://static.reader.qq.com/cover/1") ||
+                        !strcmp(req->url, "https://weread-1258476243.file.myqcloud.com/app/assets/bookcover/book_cover_default_imported_eink.png") ||
                         !strcmp(req->url, "https://wrco-40036.sh.gfp.tencent-cloud.com/fixture"));
     resp->status_code = 200;
     for (size_t i = 0; i < sizeof(sample_png); i++)
@@ -1019,13 +1036,20 @@ static void test_image_cache(void) {
     ASSERT_TRUE(wr_cache_path(c, inline_key, "img", inline_path));
     ASSERT_EQ_INT(remove(inline_path), 0);
     wr_images_free(images);
+    wr_book_t imported = {.book_id="CB_test1", .cover="https://weread-1258476243.file.myqcloud.com/app/assets/bookcover/book_cover_default_imported_eink.png"};
+    char imported_key[WR_IMAGE_KEY_LEN], imported_path[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_book_cover(c, &imported, imported_key), WR_OK);
+    ASSERT_TRUE(mock.valid_request);
+    ASSERT_EQ_INT(mock.gets, 6);
+    ASSERT_TRUE(wr_cache_path(c, imported_key, "img", imported_path));
+    ASSERT_EQ_INT(remove(imported_path), 0);
     strcpy(session.vid, "reader2");
     ASSERT_EQ_INT(wr_client_set_session(c, &session), WR_OK);
     ASSERT_EQ_INT(wr_image_read(c, key, cancel_data, NULL), WR_ERR_STORAGE);
     ASSERT_EQ_INT(wr_image_read(c, "../private", cancel_data, NULL), WR_ERR_INVALID_ARG);
     strcpy(book.cover, "https://static.reader.qq.com@localhost/1");
     ASSERT_EQ_INT(wr_book_cover(c, &book, key), WR_ERR_INVALID_ARG);
-    ASSERT_EQ_INT(mock.gets, 5);
+    ASSERT_EQ_INT(mock.gets, 6);
     char other[WR_PATH_CAP];
     ASSERT_TRUE(wr_cache_path(c, key, "img", other));
     ASSERT_TRUE(strcmp(path, other));

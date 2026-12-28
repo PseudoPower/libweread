@@ -155,6 +155,7 @@ static bool on_chapter(const wr_chapter_t *item, void *ctx) {
 
 typedef struct { wr_shelf_id_t *items; size_t count, cap; } ids;
 static bool on_id(const wr_shelf_id_t *item, void *ctx) {
+    if (item->type != 0) return true;
     ids *v = ctx;
     if (v->count == v->cap) {
         size_t cap = v->cap ? v->cap * 2 : 64;
