@@ -22,26 +22,52 @@ static uint32_t checksum(uint32_t crc, const uint8_t *p, size_t n) {
     return crc;
 }
 
+bool wr_epub_key(const wr_book_t *b, char key[WR_IMAGE_KEY_LEN]) {
+    if (!b || !*b->book_id || !key) return false;
+    char id[128];
+    int n = snprintf(id, sizeof(id), "epub|%s|%ld", b->book_id, (long)b->version);
+    if (n <= 0 || n >= (int)sizeof(id)) return false;
+    wr_cache_key(id, key);
+    return true;
+}
+
 wr_err_t wr_epub_path(wr_client_t *c, const wr_book_t *b, char *out, size_t cap) {
     if (!c || !b || !*b->book_id || !out) return WR_ERR_INVALID_ARG;
-    char id[128], key[WR_IMAGE_KEY_LEN], name[WR_PATH_CAP];
-    snprintf(id, sizeof(id), "epub|%s|%ld", b->book_id, (long)b->version);
-    wr_cache_key(id, key);
+    char key[WR_IMAGE_KEY_LEN], name[WR_PATH_CAP];
+    if (!wr_epub_key(b, key)) return WR_ERR_INVALID_ARG;
     if (!wr_cache_path(c, key, "epub", name)) return WR_ERR_STORAGE;
     if (strlen(name) >= cap) return WR_ERR_INVALID_ARG;
     strcpy(out, name);
     return WR_OK;
 }
 
+bool wr_offline_key(const wr_book_t *b, int32_t uid, char key[WR_IMAGE_KEY_LEN]) {
+    if (!b || !*b->book_id || uid < 0 || !key) return false;
+    char id[128];
+    int n = snprintf(id, sizeof(id), "chapter1|%s|%ld|%d|%ld", b->book_id, (long)b->version,
+                     (int)b->format, (long)uid);
+    if (n <= 0 || n >= (int)sizeof(id)) return false;
+    wr_cache_key(id, key);
+    return true;
+}
+
 wr_err_t ep_path(wr_client_t *c, const wr_book_t *b, int32_t uid, char path[WR_PATH_CAP]) {
     if (uid == -1) return wr_epub_path(c, b, path, WR_PATH_CAP);
     if (!c || !b || !*b->book_id || uid < 0) return WR_ERR_INVALID_ARG;
     if (!wr_client_is_logged_in(c)) return WR_ERR_NOT_LOGGED_IN;
-    char id[128], key[WR_IMAGE_KEY_LEN];
-    snprintf(id, sizeof(id), "chapter1|%s|%ld|%d|%ld", b->book_id, (long)b->version,
-             (int)b->format, (long)uid);
-    wr_cache_key(id, key);
+    char key[WR_IMAGE_KEY_LEN];
+    if (!wr_offline_key(b, uid, key)) return WR_ERR_INVALID_ARG;
     return wr_cache_path(c, key, "wrc", path) ? WR_OK : WR_ERR_STORAGE;
+}
+
+wr_err_t wr_offline_path(wr_client_t *c, const wr_book_t *b, int32_t uid, char *out, size_t cap) {
+    if (!out || uid < 0) return WR_ERR_INVALID_ARG;
+    char name[WR_PATH_CAP];
+    wr_err_t rc = ep_path(c, b, uid, name);
+    if (rc != WR_OK) return rc;
+    if (strlen(name) >= cap) return WR_ERR_INVALID_ARG;
+    strcpy(out, name);
+    return WR_OK;
 }
 
 wr_err_t wr_offline_stat(wr_client_t *c, const wr_book_t *b, int32_t uid,

@@ -20,6 +20,7 @@ void wr_epub_abort(wr_epub_writer_t *writer);
 /* Local-only operations on the current account's versioned, stored EPUBs.
  * The index is META-INF/weread.json. Image keys are relative to OEBPS/images/.
  * Callbacks stream provisional data: discard the result on any error. */
+bool wr_epub_key(const wr_book_t *book, char key[WR_IMAGE_KEY_LEN]);
 wr_err_t wr_epub_path(wr_client_t *client, const wr_book_t *book, char *out, size_t cap);
 wr_err_t wr_epub_read_index(wr_client_t *client, const wr_book_t *book, wr_data_cb cb, void *ctx);
 wr_err_t wr_epub_catalog(wr_client_t *client, const wr_book_t *book, wr_chapter_cb cb, void *ctx);

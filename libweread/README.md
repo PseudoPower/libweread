@@ -153,7 +153,7 @@ if (rc == WR_OK)
 
 - `append_receipt` 由调用方提供。Go 服务用 JSON 保存目录，按行追加 JSON 提交记录，重启后忽略残缺行，续传时比较 `wr_offline_stat` 返回的大小和 CRC32。固件可在 SD 卡上保存目录和记录，逐条读取，按 UID 对照，避免持有整本书的正文。桌面的任务调度和 JSON 管理代码在 `backend/internal/server/`。
 - 一个 `.wrc` 文件对应账号、书籍、版本、格式、章节 UID。文件采用 ZIP32 STORE，只有本章规范化的 XHTML 和插图，脚注文字保留在正文内。写入时只打开章节临时文件和中央目录临时文件，图片处理还需要额外句柄。资料完整并通过回读后才改名。文件为明文，应妥善保管 SD 卡。
-- `wr_offline_read_chapter` 的参数和回调形式与 `wr_epub_read_chapter` 相同。图片来源为 `WR_IMAGE_OFFLINE`，按需调用 `wr_offline_read_image(client, &book, uid, key, on_data, ctx)`。无图模式可跳过此调用。读取和校验接口都不访问网络，回调结果在成功返回前为暂定值。
+- `wr_offline_read_chapter` 的参数和回调形式与 `wr_epub_read_chapter` 相同。图片来源为 `WR_IMAGE_OFFLINE`，按需调用 `wr_offline_read_image(client, &book, uid, key, on_data, ctx)`。无图模式可跳过此调用。读取和校验接口都不访问网络，回调结果在成功返回前为暂定值。调用方可通过 `wr_offline_key()` / `wr_offline_path()` 与 `wr_epub_key()` 获取稳定的本地存储键和路径，并通过 `wr_image_probe_size()` 在不解码像素的情况下读取 PNG/JPEG 尺寸。
 - ESP32-S3 使用 PSRAM 和支持长文件名的 SD 卡。缓冲区按 4 KiB 分块复制与校验，单章最多 256 个图片引用。下载时仍需暂存单章响应，默认上限 4 MiB，可在编译 C 库时定义 `WR_CHAPTER_ARCHIVE_MAX_CAP` 调低字节上限。不要并行下载多章。桌面测试 `TestOfflineMemoryByChapter` 持续写入 512 份 18,000 字节的重复正文，检查 HAL 峰值及释放情况。该测试不覆盖实机 TLS、任务栈、图像解码、显示缓冲与文件系统开销。
 
 ## 整书写入与本地读取

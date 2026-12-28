@@ -490,6 +490,53 @@ bool wr_images_complete(wr_image_reader_t *r) {
 }
 
 /* Local reads never resolve an external URL or access the loose image cache. */
+bool wr_image_probe_size(const uint8_t *data, size_t len, int *width, int *height) {
+    if (width) *width = 0;
+    if (height) *height = 0;
+    if (!data || len < 16 || !width || !height) return false;
+    static const uint8_t png[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (len >= 24 && !memcmp(data, png, 8) && !memcmp(data + 12, "IHDR", 4)) {
+        uint32_t w = ((uint32_t)data[16] << 24) | ((uint32_t)data[17] << 16) |
+                     ((uint32_t)data[18] << 8) | (uint32_t)data[19];
+        uint32_t h = ((uint32_t)data[20] << 24) | ((uint32_t)data[21] << 16) |
+                     ((uint32_t)data[22] << 8) | (uint32_t)data[23];
+        if (w > 0 && h > 0 && w <= 16384 && h <= 16384) {
+            *width = (int)w;
+            *height = (int)h;
+            return true;
+        }
+        return false;
+    }
+    if (data[0] == 0xff && data[1] == 0xd8) {
+        size_t pos = 2;
+        while (pos + 4 <= len) {
+            while (pos < len && data[pos] != 0xff) pos++;
+            while (pos < len && data[pos] == 0xff) pos++;
+            if (pos >= len) break;
+            uint8_t marker = data[pos++];
+            if (marker == 0xd9 || marker == 0xda) break;
+            if (marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+            if (pos + 2 > len) break;
+            uint16_t seg = (uint16_t)(((uint16_t)data[pos] << 8) | data[pos + 1]);
+            if (seg < 2 || pos + seg > len) break;
+            bool sof = (marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) ||
+                       (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf);
+            if (sof && seg >= 7) {
+                int h = ((int)data[pos + 3] << 8) | data[pos + 4];
+                int w = ((int)data[pos + 5] << 8) | data[pos + 6];
+                if (w > 0 && h > 0 && w <= 16384 && h <= 16384) {
+                    *width = w;
+                    *height = h;
+                    return true;
+                }
+                return false;
+            }
+            pos += seg;
+        }
+    }
+    return false;
+}
+
 bool wr_images_local(wr_image_reader_t *r, wr_image_source_t source) {
     if (!wr_images_complete(r)) return false;
     for (image_ref_t *p = r->first; p; p = p->next) {

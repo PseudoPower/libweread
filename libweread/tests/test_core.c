@@ -1085,7 +1085,7 @@ static void test_epub_file(void) {
     ASSERT_EQ_INT(wr_client_set_session(c, &other), WR_OK);
     ASSERT_EQ_INT(wr_offline_stat(c, &b, 4, &size, &crc), WR_ERR_STORAGE);
     char other_path[WR_PATH_CAP];
-    ASSERT_EQ_INT(ep_path(c, &b, 4, other_path), WR_OK);
+    ASSERT_EQ_INT(wr_offline_path(c, &b, 4, other_path, sizeof(other_path)), WR_OK);
     *strrchr(other_path, '/') = 0;
     ASSERT_EQ_INT(rmdir(other_path), 0);
     ASSERT_EQ_INT(wr_client_set_session(c, &user), WR_OK);
@@ -1107,6 +1107,30 @@ static void test_epub_file(void) {
     ASSERT_EQ_INT(rmdir(root), 0);
 }
 
+static void test_keys_and_image_probe(void) {
+    wr_book_t b = {.book_id = "demo", .version = 3, .format = WR_FORMAT_EPUB};
+    char ekey[WR_IMAGE_KEY_LEN] = {0}, okey[WR_IMAGE_KEY_LEN] = {0};
+    ASSERT_TRUE(wr_epub_key(&b, ekey));
+    ASSERT_TRUE(wr_offline_key(&b, 12, okey));
+    ASSERT_EQ_INT((int)strlen(ekey), WR_IMAGE_KEY_LEN - 1);
+    ASSERT_EQ_INT((int)strlen(okey), WR_IMAGE_KEY_LEN - 1);
+    ASSERT_TRUE(strcmp(ekey, okey) != 0);
+    ASSERT_TRUE(!wr_offline_key(&b, -1, okey));
+    ASSERT_TRUE(!wr_epub_key(NULL, ekey));
+
+    const uint8_t png[24] = {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R',
+                             0, 0, 0x01, 0x90, 0, 0, 0x00, 0xc8};
+    const uint8_t jpg[17] = {0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 7, 8, 0x01, 0x2c, 0x02, 0x58};
+    int w = 0, h = 0;
+    ASSERT_TRUE(wr_image_probe_size(png, sizeof(png), &w, &h));
+    ASSERT_EQ_INT(w, 400);
+    ASSERT_EQ_INT(h, 200);
+    ASSERT_TRUE(wr_image_probe_size(jpg, sizeof(jpg), &w, &h));
+    ASSERT_EQ_INT(w, 600);
+    ASSERT_EQ_INT(h, 300);
+    ASSERT_TRUE(!wr_image_probe_size(jpg, sizeof(jpg) - 1, &w, &h));
+}
+
 int main(void) {
     RUN_TEST(test_sha256_and_anti_replay);
     RUN_TEST(test_base64_and_aes128);
@@ -1117,6 +1141,7 @@ int main(void) {
     RUN_TEST(test_image_cache);
     RUN_TEST(test_element_stream);
     RUN_TEST(test_epub_file);
+    RUN_TEST(test_keys_and_image_probe);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? 0 : 1;

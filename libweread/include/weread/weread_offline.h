@@ -11,6 +11,9 @@ extern "C" {
  * Store the size and CRC returned by stat in the task's completion record.
  * No network access in stat, read_chapter or read_image. As for EPUB, discard
  * provisional callback output if a reader returns an error. */
+bool wr_offline_key(const wr_book_t *book, int32_t uid, char key[WR_IMAGE_KEY_LEN]);
+wr_err_t wr_offline_path(wr_client_t *client, const wr_book_t *book, int32_t uid,
+                         char *out, size_t cap);
 wr_err_t wr_offline_save(wr_client_t *client, const wr_book_t *book, const wr_chapter_t *chapter);
 wr_err_t wr_offline_stat(wr_client_t *client, const wr_book_t *book, int32_t uid,
                           uint32_t *bytes, uint32_t *crc32);

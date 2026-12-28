@@ -79,6 +79,8 @@ wr_err_t wr_book_read_elements(wr_client_t *client, const wr_book_t *book,
 bool wr_book_cover_key(const wr_book_t *book, char key[WR_IMAGE_KEY_LEN]);
 wr_err_t wr_book_cover(wr_client_t *client, const wr_book_t *book, char key[WR_IMAGE_KEY_LEN]);
 wr_err_t wr_image_read(wr_client_t *client, const char *key, wr_data_cb on_data, void *ctx);
+/* Inspect PNG IHDR or JPEG SOF headers without decoding pixels. No I/O. */
+bool wr_image_probe_size(const uint8_t *data, size_t len, int *width, int *height);
 
 /* Streaming XHTML -> UTF-8 plain text converter (constant RAM, no DOM) */
 typedef struct {
