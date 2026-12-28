@@ -4,6 +4,7 @@
 #include <stdlib.h>
 
 #define WR_KV_DEVICE_ID     "device_id"
+#define WR_KV_GUEST_TOKEN   "guest_token"
 #define WR_KV_VID           "vid"
 #define WR_KV_ACCESS_TOKEN  "access_token"
 #define WR_KV_REFRESH_TOKEN "refresh_token"
@@ -114,6 +115,7 @@ wr_client_t *wr_client_create(const wr_hal_t *hal, const wr_config_t *cfg) {
     /* Load persisted deviceId and session from KV */
     if (c->hal.kv_get) {
         c->hal.kv_get(c->hal.ctx, WR_KV_DEVICE_ID, c->device_id, sizeof(c->device_id));
+        c->hal.kv_get(c->hal.ctx, WR_KV_GUEST_TOKEN, c->guest_token, sizeof(c->guest_token));
         bool has_vid = c->hal.kv_get(c->hal.ctx, WR_KV_VID, c->session.vid, sizeof(c->session.vid));
         bool has_at  = c->hal.kv_get(c->hal.ctx, WR_KV_ACCESS_TOKEN, c->session.access_token, sizeof(c->session.access_token));
         c->hal.kv_get(c->hal.ctx, WR_KV_REFRESH_TOKEN, c->session.refresh_token, sizeof(c->session.refresh_token));
@@ -200,11 +202,13 @@ wr_err_t wr_client_set_session(wr_client_t *client, const wr_session_t *session)
 void wr_client_logout_local(wr_client_t *client) {
     if (!client) return;
     memset(&client->session, 0, sizeof(client->session));
+    client->guest_token[0] = '\0';
     client->logged_in = false;
     if (client->hal.kv_del) {
         client->hal.kv_del(client->hal.ctx, WR_KV_VID);
         client->hal.kv_del(client->hal.ctx, WR_KV_ACCESS_TOKEN);
         client->hal.kv_del(client->hal.ctx, WR_KV_REFRESH_TOKEN);
         client->hal.kv_del(client->hal.ctx, WR_KV_USER_NAME);
+        client->hal.kv_del(client->hal.ctx, WR_KV_GUEST_TOKEN);
     }
 }

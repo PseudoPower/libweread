@@ -101,7 +101,22 @@ typedef struct {
     int64_t updated;
 } wr_progress_t;
 
+typedef struct {
+    int32_t book_version;     /* wr_book_t.version (0 allowed for uploaded CB_* books) */
+    int32_t chapter_uid;      /* >= 0 */
+    int32_t chapter_idx;      /* 1-based chapter index */
+    int32_t chapter_offset;   /* UTF-16 code units within chapter, >= 0 */
+    int32_t chapter_progress; /* 0..100 */
+    int32_t progress;         /* 0..100 overall book percent, or -1 to omit */
+    int32_t reading_time;     /* elapsed reading seconds >= 0 (0 for position-only sync) */
+    const char *summary;      /* optional short text snippet (NULL -> "") */
+    const char *timezone;     /* optional "+08:00" offset string (NULL -> "+08:00") */
+} wr_progress_update_t;
+
 wr_err_t wr_book_get_progress(wr_client_t *client, const char *book_id, wr_progress_t *out);
+wr_err_t wr_book_update_progress(wr_client_t *client,
+                                 const char *book_id,
+                                 const wr_progress_update_t *update);
 
 /* POST /book/chapterInfos */
 wr_err_t wr_book_get_chapters(wr_client_t *client,

@@ -114,6 +114,11 @@ static bool on_progress_elem(const wr_json_val_t *elem, size_t index, void *user
     if (wr_json_obj_get(elem, "chapterUid", &v))    wr_json_get_i32(&v, &ctx->book->progress_chapter_uid);
     if (wr_json_obj_get(elem, "chapterIdx", &v))    wr_json_get_i32(&v, &ctx->book->progress_chapter_idx);
     if (wr_json_obj_get(elem, "chapterOffset", &v)) wr_json_get_i32(&v, &ctx->book->progress_chapter_offset);
+    int64_t ut = 0;
+    if ((wr_json_obj_get(elem, "updateTime", &v) || wr_json_obj_get(elem, "readUpdateTime", &v)) &&
+        wr_json_get_i64(&v, &ut) && ut > ctx->book->read_update_time) {
+        ctx->book->read_update_time = ut;
+    }
     ctx->found = true;
     return false; /* stop searching */
 }

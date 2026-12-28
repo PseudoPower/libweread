@@ -21,6 +21,7 @@ struct wr_client {
     uint32_t timeout_ms;
 
     char device_id[WR_MAX_DEVICE_ID_LEN];
+    char guest_token[64];
     wr_session_t session;
     bool logged_in;
 
@@ -121,6 +122,13 @@ void wr_weread_anti_replay_sig(int64_t timestamp_ms,
                                const char *device_id,
                                int random_val,
                                char out_hex[65]);
+
+/* WeRead POST /book/read signature (EncryptUtils.nativeGetSignatures):
+ * remap each key -> append "5a6f1" -> lexicographical sort -> concat ->
+ * double (XOR%11 right-rotate + lowercase hex SHA-256). */
+bool wr_weread_read_sig(const char *const *keys,
+                        size_t key_count,
+                        char out_hex[65]);
 
 /* PKWARE Traditional ZipCrypto */
 typedef struct {

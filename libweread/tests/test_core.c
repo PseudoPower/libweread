@@ -205,6 +205,21 @@ static void test_sha256_and_anti_replay(void) {
     wr_sha256((const uint8_t *)concat, strlen(concat), digest);
     wr_hex_lower(digest, 32, expected);
     ASSERT_EQ_STR(hex, expected);
+
+    /* POST /book/read signature golden vectors (verified against libencrypt.so) */
+    const char *rk1[4] = {
+        "5ecdcfd7f", "123", "1735000000",
+        "91_eink01_eink01_B001_0_+08:00_0_0_1734998400_+08:00_0_0"
+    };
+    ASSERT_TRUE(wr_weread_read_sig(rk1, 4, hex));
+    ASSERT_EQ_STR(hex, "1c5afc3218a9389247ca821805ab8f26b34b894add258d3aeda4af42ff4ac95d");
+
+    const char *rk2[4] = {
+        "tok", "42", "1700000000",
+        "u_d_d_b_0_+08:00_30_0_1699999200_+08:00_30_0"
+    };
+    ASSERT_TRUE(wr_weread_read_sig(rk2, 4, hex));
+    ASSERT_EQ_STR(hex, "22819472e1ecc63b8a43393b553a6dc849227c64fdbfd753cdf92c53b0677ea7");
 }
 
 /* ============================================================================
@@ -467,7 +482,12 @@ typedef struct {
     int poll_step;
     int syncbook_calls;
     int refresh_calls;
-    int force_error_mode; /* 0=normal, 1=402, 2=499/-2063, 3=-2041, 4=-2013 */
+    int feature_calls;
+    int config_calls;
+    int read_calls;
+    int64_t now_ms_override;
+    char last_read_body[2048];
+    int force_error_mode; /* 0=normal, 1=402, 2=499/-2063, 3=-2041, 4=-2013, 5=-2054 once, 6=succ:0 */
 } mock_ctx_t;
 
 static bool mock_kv_get(void *ctx, const char *k, char *buf, size_t cap) {
@@ -512,8 +532,8 @@ static bool mock_kv_del(void *ctx, const char *k) {
 }
 
 static int64_t mock_now_ms(void *ctx) {
-    (void)ctx;
-    return 1735000000123LL;
+    mock_ctx_t *m = (mock_ctx_t *)ctx;
+    return (m && m->now_ms_override > 0) ? m->now_ms_override : 1735000000123LL;
 }
 
 static void mock_random(void *ctx, uint8_t *out, size_t len) {
@@ -600,6 +620,39 @@ static wr_err_t mock_http(void *ctx,
         on_body((const uint8_t *)j, strlen(j), cb_ctx);
         return WR_OK;
     }
+    if (strstr(req->url, "/feature?synckey=0")) {
+        m->feature_calls++;
+        const char *j = m->feature_calls > 1
+            ? "{\"feature\":{\"guest_token\":\"fresh_tok_2\"}}"
+            : "{\"feature\":{\"guest_token\":\"tok_from_feature\"}}";
+        on_body((const uint8_t *)j, strlen(j), cb_ctx);
+        return WR_OK;
+    }
+    if (strstr(req->url, "/config?token=1")) {
+        m->config_calls++;
+        const char *j = "{\"timestamp\":1735001234000,\"token\":\"cfg_tok\"}";
+        on_body((const uint8_t *)j, strlen(j), cb_ctx);
+        return WR_OK;
+    }
+    if (strstr(req->url, "/book/read")) {
+        m->read_calls++;
+        size_t n = req->body_len < sizeof(m->last_read_body) - 1 ? req->body_len : sizeof(m->last_read_body) - 1;
+        if (req->body && n > 0) memcpy(m->last_read_body, req->body, n);
+        m->last_read_body[n] = '\0';
+        if (m->force_error_mode == 5 && m->read_calls == 1) {
+            const char *j = "{\"errcode\":-2054,\"errmsg\":\"replay\"}";
+            on_body((const uint8_t *)j, strlen(j), cb_ctx);
+            return WR_OK;
+        }
+        if (m->force_error_mode == 6) {
+            const char *j = "{\"succ\":0}";
+            on_body((const uint8_t *)j, strlen(j), cb_ctx);
+            return WR_OK;
+        }
+        const char *j = "{\"succ\":1}";
+        on_body((const uint8_t *)j, strlen(j), cb_ctx);
+        return WR_OK;
+    }
     if (strstr(req->url, "/shelf/syncbook")) {
         const char *av = find_req_header(req, "appver");
         if (!av || strcmp(av, "2.1.2.10245900") != 0) {
@@ -621,7 +674,7 @@ static wr_err_t mock_http(void *ctx,
             "    {\"bookId\":\"B002\",\"title\":\"Notes\",\"author\":\"Han\",\"format\":\"txt\",\"version\":7,\"chapterSize\":5,\"soldout\":0}"
             "  ],"
             "  \"bookProgress\":["
-            "    {\"bookId\":\"B001\",\"progress\":45,\"chapterUid\":12,\"chapterIdx\":11,\"chapterOffset\":200}"
+            "    {\"bookId\":\"B001\",\"progress\":45,\"chapterUid\":12,\"chapterIdx\":11,\"chapterOffset\":200,\"updateTime\":1735000500}"
             "  ]"
             "}";
         on_body((const uint8_t *)j, strlen(j), cb_ctx);
@@ -1177,6 +1230,114 @@ static void test_keys_and_image_probe(void) {
     ASSERT_TRUE(!wr_image_probe_size(jpg, sizeof(jpg) - 1, &w, &h));
 }
 
+static void test_book_update_progress(void) {
+    mock_ctx_t mock;
+    memset(&mock, 0, sizeof(mock));
+    wr_hal_t hal = {
+        .ctx = &mock,
+        .http_request = mock_http,
+        .kv_get = mock_kv_get,
+        .kv_set = mock_kv_set,
+        .kv_del = mock_kv_del,
+        .now_ms = mock_now_ms,
+        .random_bytes = mock_random
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+
+    wr_progress_update_t upd = {
+        .book_version = 123,
+        .chapter_uid = 12,
+        .chapter_idx = 11,
+        .chapter_offset = 456,
+        .chapter_progress = 60,
+        .progress = 48,
+        .reading_time = 25,
+        .summary = "Sample text",
+        .timezone = "+08:00"
+    };
+    /* Not logged in */
+    ASSERT_EQ_INT(wr_book_update_progress(c, "B001", &upd), WR_ERR_NOT_LOGGED_IN);
+
+    wr_session_t sess = { .vid = "888001", .access_token = "tok_fresh_2", .refresh_token = "ref_2" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+
+    /* Invalid args */
+    ASSERT_EQ_INT(wr_book_update_progress(c, "../bad", &upd), WR_ERR_INVALID_ARG);
+    upd.chapter_offset = -1;
+    ASSERT_EQ_INT(wr_book_update_progress(c, "B001", &upd), WR_ERR_INVALID_ARG);
+    upd.chapter_offset = 456;
+
+    /* Normal upload: fetches guest_token once, posts /book/read with valid signature */
+    ASSERT_EQ_INT(wr_book_update_progress(c, "B001", &upd), WR_OK);
+    ASSERT_EQ_INT(mock.feature_calls, 1);
+    ASSERT_EQ_INT(mock.config_calls, 0);
+    ASSERT_EQ_INT(mock.read_calls, 1);
+
+    wr_json_val_t root, v;
+    ASSERT_TRUE(wr_json_parse_root(mock.last_read_body, strlen(mock.last_read_body), &root));
+    int32_t iv = 0;
+    int64_t ts = 0;
+    char sig_got[80] = {0};
+    ASSERT_TRUE(wr_json_obj_get(&root, "chapterUid", &v) && wr_json_get_i32(&v, &iv) && iv == 12);
+    ASSERT_TRUE(wr_json_obj_get(&root, "chapterOffset", &v) && wr_json_get_i32(&v, &iv) && iv == 456);
+    ASSERT_TRUE(wr_json_obj_get(&root, "progress", &v) && wr_json_get_i32(&v, &iv) && iv == 48);
+    ASSERT_TRUE(wr_json_obj_get(&root, "currentProgress", &v) && wr_json_get_i32(&v, &iv) && iv == 48);
+    ASSERT_TRUE(wr_json_obj_get(&root, "novalTime", &v) && wr_json_get_i32(&v, &iv) && iv == 0);
+    ASSERT_TRUE(wr_json_obj_get(&root, "readingTime", &v) && wr_json_get_i32(&v, &iv) && iv == 25);
+    ASSERT_TRUE(wr_json_obj_get(&root, "timestamp", &v) && wr_json_get_i64(&v, &ts) && ts == 1735000000LL);
+    ASSERT_TRUE(wr_json_obj_get(&root, "random", &v) && wr_json_get_i32(&v, &iv));
+    ASSERT_TRUE(wr_json_obj_get(&root, "signature", &v) && wr_json_get_str(&v, sig_got, sizeof(sig_got)) &&
+                strlen(sig_got) == 64);
+
+    /* Verify exact signature matches wr_weread_read_sig */
+    const char *dev = wr_client_device_id(c);
+    char rnd_s[16], ts_s[32], pay[384], sig_exp[65];
+    snprintf(rnd_s, sizeof(rnd_s), "%d", (int)iv);
+    snprintf(ts_s, sizeof(ts_s), "%lld", (long long)ts);
+    snprintf(pay, sizeof(pay), "888001_%s_%s_B001_0_+08:00_25_0_1734998400_+08:00_25_0", dev, dev);
+    const char *ks[4] = { "tok_from_feature", rnd_s, ts_s, pay };
+    ASSERT_TRUE(wr_weread_read_sig(ks, 4, sig_exp));
+    ASSERT_EQ_STR(sig_got, sig_exp);
+
+    /* Second upload reuses cached guest_token (no extra /feature GET) */
+    upd.progress = -1;
+    ASSERT_EQ_INT(wr_book_update_progress(c, "B001", &upd), WR_OK);
+    ASSERT_EQ_INT(mock.feature_calls, 1);
+    ASSERT_TRUE(wr_json_parse_root(mock.last_read_body, strlen(mock.last_read_body), &root));
+    ASSERT_TRUE(!wr_json_obj_get(&root, "progress", &v));
+
+    /* Unsynced local clock falls back to GET /config?token=1 server timestamp */
+    mock.now_ms_override = 1000LL;
+    ASSERT_EQ_INT(wr_book_update_progress(c, "B001", &upd), WR_OK);
+    ASSERT_EQ_INT(mock.config_calls, 1);
+    ASSERT_TRUE(wr_json_parse_root(mock.last_read_body, strlen(mock.last_read_body), &root));
+    ASSERT_TRUE(wr_json_obj_get(&root, "timestamp", &v) && wr_json_get_i64(&v, &ts) && ts == 1735001234LL);
+    mock.now_ms_override = 0;
+
+    /* -2054 triggers guest_token + server time refresh and retries once */
+    mock.read_calls = 0;
+    mock.force_error_mode = 5;
+    ASSERT_EQ_INT(wr_book_update_progress(c, "B001", &upd), WR_OK);
+    ASSERT_EQ_INT(mock.read_calls, 2);
+    ASSERT_EQ_INT(mock.feature_calls, 2);
+
+    /* succ == 0 returns WR_ERR_SERVER */
+    mock.force_error_mode = 6;
+    ASSERT_EQ_INT(wr_book_update_progress(c, "B001", &upd), WR_ERR_SERVER);
+
+    /* Shelf syncbook also captures bookProgress[].updateTime into read_update_time */
+    mock.force_error_mode = 0;
+    books_cap_t bcap;
+    memset(&bcap, 0, sizeof(bcap));
+    const char *ids[2] = { "B001", "B002" };
+    ASSERT_EQ_INT(wr_shelf_fetch_books(c, ids, 2, cap_book, &bcap), WR_OK);
+    ASSERT_EQ_INT((int)bcap.count, 2);
+    ASSERT_TRUE(bcap.books[0].read_update_time == 1735000500LL);
+
+    wr_client_destroy(c);
+}
+
 int main(void) {
     RUN_TEST(test_sha256_and_anti_replay);
     RUN_TEST(test_base64_and_aes128);
@@ -1188,6 +1349,7 @@ int main(void) {
     RUN_TEST(test_element_stream);
     RUN_TEST(test_epub_file);
     RUN_TEST(test_keys_and_image_probe);
+    RUN_TEST(test_book_update_progress);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? 0 : 1;
