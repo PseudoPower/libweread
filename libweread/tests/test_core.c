@@ -580,6 +580,16 @@ static wr_err_t mock_http(void *ctx,
         on_body((const uint8_t *)j, strlen(j), cb_ctx);
         return WR_OK;
     }
+    if (strstr(req->url, "/book/getProgress?bookId=")) {
+        const char *j = strstr(req->url, "B001") ?
+            "{\"book\":{\"bookId\":\"B001\",\"chapterUid\":5,\"chapterIdx\":3,\"chapterOffset\":234,"
+            "\"progress\":0,\"updateTime\":1700000001}}" :
+            strstr(req->url, "EMPTY") ? "{\"book\":null}" :
+            strstr(req->url, "MISMATCH") ? "{\"book\":{\"bookId\":\"X\",\"chapterUid\":2}}" :
+            strstr(req->url, "BAD") ? "{\"book\":{\"chapterUid\":2,\"chapterOffset\":-5}}" : "{}";
+        on_body((const uint8_t *)j, strlen(j), cb_ctx);
+        return WR_OK;
+    }
     if (strstr(req->url, "/shelf/syncbook")) {
         m->syncbook_calls++;
         const char *tok = find_req_header(req, "accessToken");
@@ -777,6 +787,18 @@ static void test_e2e_mock_hal(void) {
     ASSERT_EQ_INT(bcap.books[0].progress_percent, 45);
     ASSERT_EQ_INT(bcap.books[0].progress_chapter_uid, 12);
     ASSERT_EQ_INT(bcap.books[1].format, WR_FORMAT_TXT);
+
+    wr_progress_t progress = {0};
+    ASSERT_EQ_INT(wr_book_get_progress(c, "B001", &progress), WR_OK);
+    ASSERT_TRUE(progress.present && progress.chapter_uid == 5 && progress.chapter_idx == 3);
+    ASSERT_TRUE(progress.chapter_offset == 234 && progress.updated == 1700000001 && !progress.percent);
+    ASSERT_EQ_INT(wr_book_get_progress(c, "BAD", &progress), WR_ERR_JSON);
+    ASSERT_EQ_INT(wr_book_get_progress(c, "MISMATCH", &progress), WR_ERR_JSON);
+    ASSERT_EQ_INT(wr_book_get_progress(c, "MISSING", &progress), WR_ERR_JSON);
+    ASSERT_EQ_INT(wr_book_get_progress(c, "x&y", &progress), WR_ERR_INVALID_ARG);
+    ASSERT_TRUE(progress.present && progress.chapter_uid == 5);
+    ASSERT_EQ_INT(wr_book_get_progress(c, "EMPTY", &progress), WR_OK);
+    ASSERT_TRUE(!progress.present);
 
     /* 3. Chapters */
     chapters_cap_t ccap = {0};

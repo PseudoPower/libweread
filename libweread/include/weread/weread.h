@@ -91,6 +91,18 @@ wr_err_t wr_shelf_sync_full(wr_client_t *client,
  * 3. Chapter Catalog & Download + Decrypt + Unpack
  * ========================================================================== */
 
+/* Read a single book's current server position using the active session.
+ * An explicit empty record is distinct from a missing/invalid response.
+ * On failure the destination is untouched. No reading time is reported. */
+typedef struct {
+    bool present;
+    int32_t chapter_uid, chapter_idx, chapter_offset;
+    int32_t percent;
+    int64_t updated;
+} wr_progress_t;
+
+wr_err_t wr_book_get_progress(wr_client_t *client, const char *book_id, wr_progress_t *out);
+
 /* POST /book/chapterInfos */
 wr_err_t wr_book_get_chapters(wr_client_t *client,
                               const char *book_id,

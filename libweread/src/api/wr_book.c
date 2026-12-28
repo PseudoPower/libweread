@@ -1,5 +1,48 @@
 #include "wr_internal.h"
 
+static wr_err_t parse_progress(const wr_buf_t *body, const char *book_id, wr_progress_t *out) {
+    wr_json_val_t root, book, v;
+    if (!wr_json_parse_root((const char *)body->data, body->len, &root) ||
+        root.type != WR_JSON_OBJECT || !wr_json_obj_get(&root, "book", &book)) return WR_ERR_JSON;
+    wr_progress_t p = {0};
+    if (book.type == WR_JSON_NULL) {
+        *out = p;
+        return WR_OK;
+    }
+    if (book.type != WR_JSON_OBJECT) return WR_ERR_JSON;
+    if (wr_json_obj_get(&book, "bookId", &v)) {
+        char id[WR_MAX_BOOK_ID_LEN];
+        if (!wr_json_get_str(&v, id, sizeof(id)) || strcmp(id, book_id)) return WR_ERR_JSON;
+    }
+    if (!wr_json_obj_get(&book, "chapterUid", &v) || !wr_json_get_i32(&v, &p.chapter_uid) ||
+        p.chapter_uid < -1) return WR_ERR_JSON;
+    if (wr_json_obj_get(&book, "chapterIdx", &v) && !wr_json_get_i32(&v, &p.chapter_idx)) return WR_ERR_JSON;
+    if (wr_json_obj_get(&book, "chapterOffset", &v) &&
+        (!wr_json_get_i32(&v, &p.chapter_offset) || p.chapter_offset < 0)) return WR_ERR_JSON;
+    if (wr_json_obj_get(&book, "progress", &v) &&
+        (!wr_json_get_i32(&v, &p.percent) || p.percent < 0 || p.percent > 100)) return WR_ERR_JSON;
+    if ((wr_json_obj_get(&book, "updateTime", &v) || wr_json_obj_get(&book, "readUpdateTime", &v)) &&
+        (!wr_json_get_i64(&v, &p.updated) || p.updated < 0)) return WR_ERR_JSON;
+    p.present = p.chapter_uid >= 0 || p.percent || p.chapter_offset || p.updated || p.chapter_idx > 0;
+    *out = p;
+    return WR_OK;
+}
+
+wr_err_t wr_book_get_progress(wr_client_t *client, const char *book_id, wr_progress_t *out) {
+    if (!client || !book_id || !*book_id || !out || strlen(book_id) >= WR_MAX_BOOK_ID_LEN ||
+        book_id[strspn(book_id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")])
+        return WR_ERR_INVALID_ARG;
+    wr_clear_last_error(client);
+    char path[WR_MAX_BOOK_ID_LEN + 32];
+    snprintf(path, sizeof(path), "/book/getProgress?bookId=%s", book_id);
+    wr_buf_t body;
+    wr_buf_init(&body, &client->hal, 64u * 1024u);
+    wr_err_t rc = wr_metadata_request(client, path, NULL, &body);
+    if (rc == WR_OK) rc = parse_progress(&body, book_id, out);
+    wr_buf_free(&body);
+    return rc;
+}
+
 /* ============================================================================
  * Chapter Catalog (POST /book/chapterInfos)
  * ========================================================================== */
