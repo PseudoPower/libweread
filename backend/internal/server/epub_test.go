@@ -140,7 +140,7 @@ func TestLocalEPUBRestart(t *testing.T) {
 			return err
 		}
 		if !e.IsDir() && !strings.HasSuffix(p, ".epub") {
-			if filepath.Ext(p) != ".img" && filepath.Ext(p) != ".json" {
+			if filepath.Ext(p) != ".img" && filepath.Ext(p) != ".json" && e.Name() != ".layout_v2" {
 				t.Fatalf("orphaned temp %s", p)
 			}
 			if err := os.Remove(p); err != nil {
@@ -362,7 +362,14 @@ func TestCancelEPUBTask(t *testing.T) {
 	unblock()
 	awaitDownload(t, s, "canceled")
 	check(t, h, "GET", "/api/books/mist/epub", 404, "BOOK_NOT_FOUND")
-	if matches, _ := filepath.Glob(filepath.Join(dir, "*", "*.epub*")); len(matches) > 0 {
+	var matches []string
+	filepath.WalkDir(dir, func(p string, e os.DirEntry, err error) error {
+		if err == nil && !e.IsDir() && strings.Contains(e.Name(), ".epub") {
+			matches = append(matches, p)
+		}
+		return nil
+	})
+	if len(matches) > 0 {
 		t.Fatal(matches)
 	}
 	check(t, h, "POST", "/api/books/mist/epub", 200, "running")

@@ -42,59 +42,72 @@ func (p *publication) valid(b wr.Book) bool {
 // the book headers here. The C reader streams the selected index on demand.
 func (s *Server) discover() map[string]wr.Book {
 	books := make(map[string]wr.Book)
-	sample, err := s.client.EPUBPath(wr.Book{ID: "sample"})
+	accountDir, err := s.client.AccountDir()
 	if err != nil {
 		return books
 	}
-	dir := filepath.Dir(sample)
-	files, _ := os.ReadDir(dir)
-	for _, file := range files {
-		if !file.Type().IsRegular() {
+	booksDir := filepath.Join(accountDir, "books")
+	bookEntries, _ := os.ReadDir(booksDir)
+	for _, be := range bookEntries {
+		if !be.IsDir() {
 			continue
 		}
-		if strings.HasSuffix(file.Name(), ".offline.json") {
-			path := filepath.Join(dir, file.Name())
-			if p, err := s.loadCatalog(path); err == nil {
-				b := p.Book
-				b.Local = false
-				if old, ok := books[b.ID]; !ok || b.Version > old.Version {
-					books[b.ID] = b
-				}
-			}
-			continue
-		}
-		if !strings.HasSuffix(file.Name(), ".epub") {
-			continue
-		}
-		path := filepath.Join(dir, file.Name())
-		z, err := zip.OpenReader(path)
-		if err != nil {
-			continue
-		}
-		for _, f := range z.File {
-			if f.Name != "META-INF/weread.json" || f.Method != zip.Store || f.UncompressedSize64 > 16<<20 {
+		verEntries, _ := os.ReadDir(filepath.Join(booksDir, be.Name()))
+		for _, ve := range verEntries {
+			if !ve.IsDir() || !strings.HasPrefix(ve.Name(), "v") {
 				continue
 			}
-			r, err := f.Open()
-			if err != nil {
-				break
-			}
-			var p publication
-			err = json.NewDecoder(io.LimitReader(r, 16<<20)).Decode(&p)
-			r.Close()
-			if err != nil || !p.valid(p.Book) {
-				break
-			}
-			actual, err := s.client.EPUBPath(p.Book)
-			if err == nil && actual == path {
-				p.Book.Local = true
-				if old, ok := books[p.Book.ID]; !ok || p.Book.Version >= old.Version {
-					books[p.Book.ID] = p.Book
+			vdir := filepath.Join(booksDir, be.Name(), ve.Name())
+			files, _ := os.ReadDir(vdir)
+			for _, file := range files {
+				if !file.Type().IsRegular() {
+					continue
 				}
+				name := file.Name()
+				path := filepath.Join(vdir, name)
+				if strings.HasPrefix(name, "offline.") && strings.HasSuffix(name, ".json") {
+					if p, err := s.loadCatalog(path); err == nil {
+						b := p.Book
+						b.Local = false
+						if old, ok := books[b.ID]; !ok || b.Version > old.Version {
+							books[b.ID] = b
+						}
+					}
+					continue
+				}
+				if name != "book.epub" {
+					continue
+				}
+				z, err := zip.OpenReader(path)
+				if err != nil {
+					continue
+				}
+				for _, f := range z.File {
+					if f.Name != "META-INF/weread.json" || f.Method != zip.Store || f.UncompressedSize64 > 16<<20 {
+						continue
+					}
+					r, err := f.Open()
+					if err != nil {
+						break
+					}
+					var p publication
+					err = json.NewDecoder(io.LimitReader(r, 16<<20)).Decode(&p)
+					r.Close()
+					if err != nil || !p.valid(p.Book) {
+						break
+					}
+					actual, err := s.client.EPUBPath(p.Book)
+					if err == nil && actual == path {
+						p.Book.Local = true
+						if old, ok := books[p.Book.ID]; !ok || p.Book.Version >= old.Version {
+							books[p.Book.ID] = p.Book
+						}
+					}
+					break
+				}
+				z.Close()
 			}
-			break
 		}
-		z.Close()
 	}
 	return books
 }

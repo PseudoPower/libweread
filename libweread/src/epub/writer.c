@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "zip.h"
+#include <sys/stat.h>
 #include <time.h>
 
 /* The catalog, central directory and endnotes use SD scratch files. Only the
@@ -136,8 +137,9 @@ static bool text(const uint8_t *p, size_t n, void *ctx) {
 
 static bool extension(wr_client_t *c, const char *key, char ext[4]) {
     char path[WR_PATH_CAP];
-    if (!wr_cache_path(c, key, "img", path)) return false;
-    FILE *f = fopen(path, "rb");
+    FILE *f = NULL;
+    if (wr_cache_path(c, key, "img", path)) f = fopen(path, "rb");
+    if (!f && wr_cache_path(c, key, "cover", path)) f = fopen(path, "rb");
     if (!f) return false;
     int first = fgetc(f);
     fclose(f);
@@ -288,8 +290,8 @@ wr_err_t wr_epub_add(wr_epub_writer_t *w, const wr_chapter_t *ch) {
 static bool json_string(wr_epub_writer_t *w, const char *s) {
     wr_buf_t buf;
     wr_buf_init(&buf, &w->c->hal, 2048);
-    bool ok = wr_json_write_escaped_str(&buf, s) &&
-              fwrite(buf.data, 1, buf.len, w->zip.output.fp) == buf.len;
+    bool ok = wr_json_write_escaped_str(&buf, s) && wr_buf_terminate(&buf) &&
+              fputs((const char *)buf.data, w->zip.output.fp) >= 0;
     wr_buf_free(&buf);
     return ok;
 }
@@ -429,16 +431,26 @@ wr_err_t wr_offline_save(wr_client_t *c, const wr_book_t *b, const wr_chapter_t 
     w->book = *b;
     rc = ep_open(&w->zip, path) ? write_chapter(w, ch, true) : WR_ERR_STORAGE;
     if (!dispose(w, rc == WR_OK) && rc == WR_OK) rc = WR_ERR_STORAGE;
+    if (rc == WR_OK && b->title[0]) {
+        struct stat st;
+        if (wr_store_book_meta_path(c, b->book_id, path, sizeof(path)) == WR_OK &&
+            stat(path, &st) != 0) {
+            (void)wr_store_save_book_meta(c, b);
+        }
+    }
     return rc;
 }
 
 wr_err_t wr_epub_finish(wr_epub_writer_t *w) {
     if (!w) return WR_ERR_INVALID_ARG;
+    wr_client_t *c = w->c;
+    wr_book_t book = w->book;
     wr_err_t rc = w->error;
     if (rc == WR_OK && !same_account(w)) rc = WR_ERR_NOT_LOGGED_IN;
     if (rc == WR_OK && w->count != w->expected) rc = WR_ERR_ARCHIVE;
     if (rc == WR_OK && !documents(w)) rc = WR_ERR_STORAGE;
     if (!dispose(w, rc == WR_OK) && rc == WR_OK) rc = WR_ERR_STORAGE;
+    if (rc == WR_OK && book.title[0]) (void)wr_store_save_book_meta(c, &book);
     return rc;
 }
 

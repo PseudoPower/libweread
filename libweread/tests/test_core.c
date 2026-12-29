@@ -4,10 +4,45 @@
 #include "wr_internal.h"
 #include "epub/zip.h"
 
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <zlib.h>
+
+static int rm_rf(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) return remove(path);
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    struct dirent *de;
+    int rc = 0;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char child[1024];
+        snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+        if (rm_rf(child) != 0) rc = -1;
+    }
+    closedir(d);
+    if (rmdir(path) != 0) rc = -1;
+    return rc;
+}
+
+static void write_stub_file(const char *path, const char *content) {
+    wr_ensure_parent_dir(path);
+    FILE *fp = fopen(path, "wb");
+    if (fp) {
+        fwrite(content, 1, strlen(content), fp);
+        fclose(fp);
+    }
+}
+
+static bool file_exists_reg(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
 
 static int g_tests_run = 0;
 static int g_tests_failed = 0;
@@ -1073,7 +1108,9 @@ static void test_image_cache(void) {
     ASSERT_EQ_INT(bytes.len, sizeof(sample_png));
     ASSERT_TRUE(!memcmp(bytes.data, sample_png, bytes.len));
     wr_buf_free(&bytes);
-    ASSERT_TRUE(wr_cache_path(c, key, "img", path));
+    ASSERT_TRUE(wr_cache_path(c, key, "cover", path));
+    ASSERT_TRUE(strstr(path, "/covers/") != NULL);
+    ASSERT_TRUE(file_exists_reg(path));
     wr_chapter_t chapter = {.chapter_uid = 3, .tar="https://res.weread.qq.com/wrco/pack"};
     char inline_key[WR_IMAGE_KEY_LEN] = {0}, inline_path[WR_PATH_CAP];
     wr_reader_t reader = {.on_image = image_result, .ctx = inline_key};
@@ -1087,6 +1124,7 @@ static void test_image_cache(void) {
     ASSERT_TRUE(mock.authenticated_tar && mock.redirected_without_session && mock.valid_request);
     ASSERT_EQ_INT(mock.gets, 5);
     ASSERT_TRUE(wr_cache_path(c, inline_key, "img", inline_path));
+    ASSERT_TRUE(strstr(inline_path, "/cache/img/") != NULL);
     ASSERT_EQ_INT(remove(inline_path), 0);
     wr_images_free(images);
     wr_book_t imported = {.book_id="CB_test1", .cover="https://weread-1258476243.file.myqcloud.com/app/assets/bookcover/book_cover_default_imported_eink.png"};
@@ -1094,7 +1132,7 @@ static void test_image_cache(void) {
     ASSERT_EQ_INT(wr_book_cover(c, &imported, imported_key), WR_OK);
     ASSERT_TRUE(mock.valid_request);
     ASSERT_EQ_INT(mock.gets, 6);
-    ASSERT_TRUE(wr_cache_path(c, imported_key, "img", imported_path));
+    ASSERT_TRUE(wr_cache_path(c, imported_key, "cover", imported_path));
     ASSERT_EQ_INT(remove(imported_path), 0);
     strcpy(session.vid, "reader2");
     ASSERT_EQ_INT(wr_client_set_session(c, &session), WR_OK);
@@ -1104,15 +1142,11 @@ static void test_image_cache(void) {
     ASSERT_EQ_INT(wr_book_cover(c, &book, key), WR_ERR_INVALID_ARG);
     ASSERT_EQ_INT(mock.gets, 6);
     char other[WR_PATH_CAP];
-    ASSERT_TRUE(wr_cache_path(c, key, "img", other));
+    ASSERT_TRUE(wr_cache_path(c, key, "cover", other));
     ASSERT_TRUE(strcmp(path, other));
     wr_client_destroy(c);
     ASSERT_EQ_INT(remove(path), 0);
-    *strrchr(path, '/') = 0;
-    *strrchr(other, '/') = 0;
-    ASSERT_EQ_INT(rmdir(path), 0);
-    ASSERT_EQ_INT(rmdir(other), 0);
-    ASSERT_EQ_INT(rmdir(root), 0);
+    ASSERT_EQ_INT(rm_rf(root), 0);
 }
 
 static bool no_picture(const wr_image_ref_t *image, void *ctx) {
@@ -1159,10 +1193,15 @@ static void test_epub_file(void) {
     ASSERT_EQ_INT(wr_epub_read_image(c, &b, "../other.jpg", cancel_data, NULL), WR_ERR_INVALID_ARG);
     char path[WR_PATH_CAP];
     ASSERT_EQ_INT(wr_epub_path(c, &b, path, sizeof(path)), WR_OK);
+    ASSERT_TRUE(strstr(path, "/books/B002/v1/book.epub") != NULL);
+    wr_book_t meta_check = {0};
+    ASSERT_EQ_INT(wr_store_load_book_meta(c, "B002", &meta_check, NULL), WR_OK);
+    ASSERT_EQ_STR(meta_check.title, "A & B");
 
     uint32_t size = 0, crc = 0, old_size, old_crc;
     char chapter_path[WR_PATH_CAP];
     ASSERT_EQ_INT(ep_path(c, &b, 4, chapter_path), WR_OK);
+    ASSERT_TRUE(strstr(chapter_path, "/books/B002/v1/chapters/0/4t.wrc") != NULL);
     ASSERT_EQ_INT(wr_offline_save(c, &b, &ch), WR_OK);
     ASSERT_EQ_INT(wr_offline_stat(c, &b, 4, &old_size, &old_crc), WR_OK);
     ASSERT_TRUE(old_size > 0 && old_crc != 0);
@@ -1185,8 +1224,7 @@ static void test_epub_file(void) {
     ASSERT_EQ_INT(wr_offline_stat(c, &b, 4, &size, &crc), WR_ERR_STORAGE);
     char other_path[WR_PATH_CAP];
     ASSERT_EQ_INT(wr_offline_path(c, &b, 4, other_path, sizeof(other_path)), WR_OK);
-    *strrchr(other_path, '/') = 0;
-    ASSERT_EQ_INT(rmdir(other_path), 0);
+    ASSERT_TRUE(!file_exists_reg(other_path));
     ASSERT_EQ_INT(wr_client_set_session(c, &user), WR_OK);
     b.format = WR_FORMAT_EPUB;
     ASSERT_EQ_INT(wr_offline_save(c, &b, &ch), WR_ERR_CRYPTO);
@@ -1201,9 +1239,7 @@ static void test_epub_file(void) {
     ASSERT_EQ_INT(wr_epub_finish(w), WR_ERR_NEED_PAY);
     wr_client_destroy(c);
     ASSERT_EQ_INT(remove(path), 0);
-    *strrchr(path, '/') = 0;
-    ASSERT_EQ_INT(rmdir(path), 0);
-    ASSERT_EQ_INT(rmdir(root), 0);
+    ASSERT_EQ_INT(rm_rf(root), 0);
 }
 
 static void test_keys_and_image_probe(void) {
@@ -1338,6 +1374,217 @@ static void test_book_update_progress(void) {
     wr_client_destroy(c);
 }
 
+typedef struct {
+    int32_t uids[16];
+    bool is_wrc[16];
+    size_t count;
+} uid_cap_t;
+
+static bool cap_uid(int32_t uid, bool is_wrc, uint32_t bytes, void *ctx) {
+    uid_cap_t *u = (uid_cap_t *)ctx;
+    (void)bytes;
+    if (u->count < 16) {
+        u->uids[u->count] = uid;
+        u->is_wrc[u->count] = is_wrc;
+        u->count++;
+    }
+    return true;
+}
+
+static void test_store_v2(void) {
+    /* 1. Safe book directory name rules */
+    char dir[72];
+    ASSERT_TRUE(wr_store_book_dir_name("31503072", dir, sizeof(dir)));
+    ASSERT_EQ_STR(dir, "31503072");
+    ASSERT_TRUE(wr_store_book_dir_name("CB_DBh38D3A-1", dir, sizeof(dir)));
+    ASSERT_EQ_STR(dir, "CB_DBh38D3A-1");
+    ASSERT_TRUE(wr_store_book_dir_name("../escape", dir, sizeof(dir)));
+    ASSERT_TRUE(strncmp(dir, "h_", 2) == 0 && strlen(dir) == 34);
+    ASSERT_TRUE(!wr_store_book_dir_name("", dir, sizeof(dir)));
+
+    /* 2. Client setup */
+    mock_ctx_t mock;
+    memset(&mock, 0, sizeof(mock));
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = mock_http, .now_ms = mock_now_ms, .random_bytes = mock_random
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    char root[] = "./store-v2-XXXXXX";
+    ASSERT_TRUE(c && mkdtemp(root));
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+    wr_session_t sess = { .vid = "99001", .access_token = "tok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+
+    /* 3. Path builders (no mkdir side effect) */
+    wr_book_t b1 = {
+        .book_id = "31503072", .title = "三体 \"全集\"", .author = "刘慈欣",
+        .cover = "https://static.reader.qq.com/cover/santi?sign=secret",
+        .format = WR_FORMAT_EPUB, .version = 12, .chapter_size = 30,
+        .progress_percent = 45, .progress_chapter_uid = 9, .progress_chapter_idx = 9,
+        .progress_chapter_offset = 120, .read_update_time = 1735000900LL
+    };
+    wr_book_t b2 = {
+        .book_id = "CB_novel01", .title = "长篇小说", .author = "佚名",
+        .format = WR_FORMAT_TXT, .version = 0, .chapter_size = 600
+    };
+    char p[WR_PATH_CAP], acct[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_store_account_dir(c, acct, sizeof(acct)), WR_OK);
+    ASSERT_EQ_INT(wr_store_chapter_path(c, &b1, 5, "wrc", p, sizeof(p)), WR_OK);
+    ASSERT_TRUE(strstr(p, "/books/31503072/v12/chapters/0/5.wrc") != NULL);
+    ASSERT_EQ_INT(wr_store_chapter_path(c, &b2, 520, "wrc", p, sizeof(p)), WR_OK);
+    ASSERT_TRUE(strstr(p, "/books/CB_novel01/v0/chapters/2/520t.wrc") != NULL);
+    ASSERT_EQ_INT(wr_store_chapter_path(c, &b2, 520, "wrt", p, sizeof(p)), WR_OK);
+    ASSERT_TRUE(strstr(p, "/books/CB_novel01/v0/chapters/2/520.wrt") != NULL);
+    ASSERT_EQ_INT(wr_store_progress_path(c, b1.book_id, b1.version, "wrp", p, sizeof(p)), WR_OK);
+    ASSERT_TRUE(strstr(p, "/progress/31503072-v12.wrp") != NULL);
+    /* Ensure account dir was NOT created by path builders */
+    struct stat st;
+    ASSERT_TRUE(stat(acct, &st) != 0);
+
+    /* 4. Shelf & Catalog save/load + corruption fallback to .bak */
+    wr_book_t books_in[2] = { b1, b2 };
+    ASSERT_EQ_INT(wr_store_save_shelf(c, books_in, 2), WR_OK);
+    /* Save twice so .bak exists */
+    ASSERT_EQ_INT(wr_store_save_shelf(c, books_in, 2), WR_OK);
+
+    books_cap_t bcap;
+    memset(&bcap, 0, sizeof(bcap));
+    ASSERT_EQ_INT(wr_store_load_shelf(c, cap_book, &bcap), WR_OK);
+    ASSERT_EQ_INT(bcap.count, 2);
+    ASSERT_EQ_STR(bcap.books[0].book_id, "31503072");
+    ASSERT_EQ_STR(bcap.books[0].title, "三体 \"全集\"");
+    ASSERT_TRUE(strlen(bcap.books[0].cover) == 32 && strstr(bcap.books[0].cover, "secret") == NULL);
+    ASSERT_EQ_INT(bcap.books[0].read_update_time, 1735000900LL);
+
+    /* Corrupt primary shelf.jsonl; verify .bak fallback delivers exact 2 books (no duplicates) */
+    char shelf_p[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_store_shelf_path(c, shelf_p, sizeof(shelf_p)), WR_OK);
+    FILE *sfp = fopen(shelf_p, "r+b");
+    ASSERT_TRUE(sfp != NULL);
+    ASSERT_EQ_INT(fseek(sfp, -6, SEEK_END), 0);
+    fputs("0000", sfp);
+    fclose(sfp);
+    memset(&bcap, 0, sizeof(bcap));
+    ASSERT_EQ_INT(wr_store_load_shelf(c, cap_book, &bcap), WR_OK);
+    ASSERT_EQ_INT(bcap.count, 2);
+
+    /* Catalog save/load + auto meta.json */
+    wr_chapter_t chs[2] = {
+        { .chapter_uid = 1, .chapter_idx = 1, .level = 1, .paid = false, .title = "序章" },
+        { .chapter_uid = 520, .chapter_idx = 2, .level = 2, .paid = true, .title = "第520章" }
+    };
+    ASSERT_EQ_INT(wr_store_save_catalog(c, &b2, chs, 2), WR_OK);
+    chapters_cap_t ccap;
+    memset(&ccap, 0, sizeof(ccap));
+    ASSERT_EQ_INT(wr_store_load_catalog(c, &b2, cap_chapter, &ccap), WR_OK);
+    ASSERT_EQ_INT(ccap.count, 2);
+    ASSERT_EQ_STR(ccap.chapters[1].title, "第520章");
+    ASSERT_TRUE(ccap.chapters[1].paid);
+
+    wr_book_t meta_out = {0};
+    char ckey[WR_IMAGE_KEY_LEN] = {0};
+    ASSERT_EQ_INT(wr_store_load_book_meta(c, b2.book_id, &meta_out, ckey), WR_OK);
+    ASSERT_EQ_STR(meta_out.title, "长篇小说");
+    ASSERT_EQ_INT(meta_out.format, WR_FORMAT_TXT);
+
+    /* 5. Scan book across multiple buckets + dedup .wrt.bak + delete cache preserving progress & toc */
+    char ch0[WR_PATH_CAP], ch1[WR_PATH_CAP], ch1_bak[WR_PATH_CAP], ch2[WR_PATH_CAP], ep_p[WR_PATH_CAP], prog_p[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_store_chapter_path(c, &b2, 1, "wrc", ch0, sizeof(ch0)), WR_OK);
+    ASSERT_EQ_INT(wr_store_chapter_path(c, &b2, 520, "wrt", ch1, sizeof(ch1)), WR_OK);
+    snprintf(ch1_bak, sizeof(ch1_bak), "%s.bak", ch1);
+    ASSERT_EQ_INT(wr_store_chapter_path(c, &b2, 521, "wrt", ch2, sizeof(ch2)), WR_OK);
+    strcat(ch2, ".bak");
+    ASSERT_EQ_INT(wr_epub_path(c, &b2, ep_p, sizeof(ep_p)), WR_OK);
+    ASSERT_EQ_INT(wr_store_progress_path(c, b2.book_id, b2.version, "wrp", prog_p, sizeof(prog_p)), WR_OK);
+    write_stub_file(ch0, "wrc-bytes");
+    write_stub_file(ch1, "wrt-bytes");
+    write_stub_file(ch1_bak, "wrt-bak-dup");
+    write_stub_file(ch2, "wrt-bak-only");
+    write_stub_file(ep_p, "epub-bytes");
+    write_stub_file(prog_p, "WRP3-keep");
+
+    wr_store_book_stats_t stats;
+    uid_cap_t ucap;
+    memset(&ucap, 0, sizeof(ucap));
+    ASSERT_EQ_INT(wr_store_scan_book(c, &b2, &stats, cap_uid, &ucap), WR_OK);
+    ASSERT_TRUE(stats.epub_ready);
+    ASSERT_EQ_INT(stats.wrc_count, 1);
+    ASSERT_EQ_INT(stats.wrt_count, 2); /* 520.wrt (deduped from .bak) + 521.wrt.bak */
+    ASSERT_EQ_INT(ucap.count, 3);
+
+    /* List books discovers meta.json */
+    memset(&bcap, 0, sizeof(bcap));
+    ASSERT_EQ_INT(wr_store_list_books(c, cap_book, &bcap), WR_OK);
+    ASSERT_EQ_INT(bcap.count, 1);
+    ASSERT_EQ_STR(bcap.books[0].book_id, "CB_novel01");
+
+    /* Delete book cache removes epub & chapters, preserves progress, toc.jsonl, meta.json */
+    ASSERT_EQ_INT(wr_store_delete_book_cache(c, &b2), WR_OK);
+    ASSERT_TRUE(!file_exists_reg(ep_p));
+    ASSERT_TRUE(!file_exists_reg(ch0));
+    ASSERT_TRUE(!file_exists_reg(ch1));
+    ASSERT_TRUE(file_exists_reg(prog_p));
+    char toc_p[WR_PATH_CAP], meta_p[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_store_toc_path(c, &b2, toc_p, sizeof(toc_p)), WR_OK);
+    ASSERT_EQ_INT(wr_store_book_meta_path(c, b2.book_id, meta_p, sizeof(meta_p)), WR_OK);
+    ASSERT_TRUE(file_exists_reg(toc_p));
+    ASSERT_TRUE(file_exists_reg(meta_p));
+
+    /* 6. Option B migration: fresh account with legacy flat files */
+    wr_session_t sess2 = { .vid = "legacy_user", .access_token = "tok2" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess2), WR_OK);
+    ASSERT_EQ_INT(wr_store_account_dir(c, acct, sizeof(acct)), WR_OK);
+    ASSERT_EQ_INT(wr_store_save_shelf(c, books_in, 2), WR_OK);
+
+    char bkey[WR_IMAGE_KEY_LEN], idver[96];
+    snprintf(idver, sizeof(idver), "%s|%ld", b1.book_id, (long)b1.version);
+    wr_cache_key(idver, bkey);
+
+    char old_wrp[WR_PATH_CAP], old_wrq[WR_PATH_CAP], old_toc[WR_PATH_CAP];
+    char old_wrc[WR_PATH_CAP], old_cov[WR_PATH_CAP], old_img[WR_PATH_CAP];
+    snprintf(old_wrp, sizeof(old_wrp), "%s/pos-%s.wrp", acct, bkey);
+    snprintf(old_wrq, sizeof(old_wrq), "%s/pos-%s.wrq", acct, bkey);
+    snprintf(old_toc, sizeof(old_toc), "%s/toc-%s.jsonl", acct, bkey);
+    snprintf(old_wrc, sizeof(old_wrc), "%s/0123456789abcdef0123456789abcdef.wrc", acct);
+    snprintf(old_cov, sizeof(old_cov), "%s/cov-0123456789abcdef0123456789abcdef.a2l8", acct);
+    snprintf(old_img, sizeof(old_img), "%s/0123456789abcdef0123456789abcdef.img", acct);
+    write_stub_file(old_wrp, "WRP3-data");
+    write_stub_file(old_wrq, "WRQ1-data");
+    write_stub_file(old_toc, "TOC-data");
+    write_stub_file(old_wrc, "OLD-WRC");
+    write_stub_file(old_cov, "OLD-COV");
+    write_stub_file(old_img, "OLD-IMG");
+
+    ASSERT_EQ_INT(wr_store_migrate_v2(c), WR_OK);
+
+    /* Verify preserved & migrated files */
+    char marker[WR_PATH_CAP], new_wrp[WR_PATH_CAP], new_wrq[WR_PATH_CAP], new_toc[WR_PATH_CAP], new_meta[WR_PATH_CAP];
+    snprintf(marker, sizeof(marker), "%s/.layout_v2", acct);
+    ASSERT_TRUE(file_exists_reg(marker));
+    ASSERT_EQ_INT(wr_store_shelf_path(c, shelf_p, sizeof(shelf_p)), WR_OK);
+    ASSERT_TRUE(file_exists_reg(shelf_p));
+    ASSERT_EQ_INT(wr_store_progress_path(c, b1.book_id, b1.version, "wrp", new_wrp, sizeof(new_wrp)), WR_OK);
+    ASSERT_EQ_INT(wr_store_progress_path(c, b1.book_id, b1.version, "wrq", new_wrq, sizeof(new_wrq)), WR_OK);
+    ASSERT_EQ_INT(wr_store_toc_path(c, &b1, new_toc, sizeof(new_toc)), WR_OK);
+    ASSERT_EQ_INT(wr_store_book_meta_path(c, b1.book_id, new_meta, sizeof(new_meta)), WR_OK);
+    ASSERT_TRUE(file_exists_reg(new_wrp));
+    ASSERT_TRUE(file_exists_reg(new_wrq));
+    ASSERT_TRUE(file_exists_reg(new_toc));
+    ASSERT_TRUE(file_exists_reg(new_meta));
+    /* Verify legacy flat caches purged */
+    ASSERT_TRUE(!file_exists_reg(old_wrp));
+    ASSERT_TRUE(!file_exists_reg(old_wrq));
+    ASSERT_TRUE(!file_exists_reg(old_toc));
+    ASSERT_TRUE(!file_exists_reg(old_wrc));
+    ASSERT_TRUE(!file_exists_reg(old_cov));
+    ASSERT_TRUE(!file_exists_reg(old_img));
+    /* Second migration call is an idempotent no-op */
+    ASSERT_EQ_INT(wr_store_migrate_v2(c), WR_OK);
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
 int main(void) {
     RUN_TEST(test_sha256_and_anti_replay);
     RUN_TEST(test_base64_and_aes128);
@@ -1350,6 +1597,7 @@ int main(void) {
     RUN_TEST(test_epub_file);
     RUN_TEST(test_keys_and_image_probe);
     RUN_TEST(test_book_update_progress);
+    RUN_TEST(test_store_v2);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? 0 : 1;

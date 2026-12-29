@@ -6,7 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
-	"strings"
+	"path/filepath"
 
 	wr "local/weread/backend/internal/weread"
 )
@@ -35,7 +35,7 @@ func (s *Server) planPath(b wr.Book) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSuffix(path, ".epub") + "." + b.Format + ".offline.json", nil
+	return filepath.Join(filepath.Dir(path), "offline."+b.Format+".json"), nil
 }
 
 func (s *Server) loadCatalog(path string) (*offlinePlan, error) {
@@ -117,6 +117,9 @@ func storageError() error {
 }
 
 func writeJSON(path string, appendRow bool, encode func(*json.Encoder) error) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return storageError()
+	}
 	name, flags := path+".part", os.O_TRUNC
 	if appendRow {
 		name, flags = path, os.O_APPEND

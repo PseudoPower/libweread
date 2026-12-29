@@ -8,20 +8,6 @@ static uint32_t u32(const uint8_t *p) { return u16(p) | ((uint32_t)u16(p + 2) <<
 static void put16(uint8_t *p, unsigned n) { p[0] = (uint8_t)n; p[1] = (uint8_t)(n >> 8); }
 static void put32(uint8_t *p, uint32_t n) { put16(p, n); put16(p + 2, n >> 16); }
 
-/* Small constant table, also usable without zlib on the device. */
-static uint32_t checksum(uint32_t crc, const uint8_t *p, size_t n) {
-    static const uint32_t tab[16] = {
-        0,0x1db71064,0x3b6e20c8,0x26d930ac,0x76dc4190,0x6b6b51f4,0x4db26158,0x5005713c,
-        0xedb88320,0xf00f9344,0xd6d6a3e8,0xcb61b38c,0x9b64c2b0,0x86d3d2d4,0xa00ae278,0xbdbdf21c
-    };
-    while (n--) {
-        crc ^= *p++;
-        crc = (crc >> 4) ^ tab[crc & 15];
-        crc = (crc >> 4) ^ tab[crc & 15];
-    }
-    return crc;
-}
-
 bool wr_epub_key(const wr_book_t *b, char key[WR_IMAGE_KEY_LEN]) {
     if (!b || !*b->book_id || !key) return false;
     char id[128];
@@ -33,12 +19,11 @@ bool wr_epub_key(const wr_book_t *b, char key[WR_IMAGE_KEY_LEN]) {
 
 wr_err_t wr_epub_path(wr_client_t *c, const wr_book_t *b, char *out, size_t cap) {
     if (!c || !b || !*b->book_id || !out) return WR_ERR_INVALID_ARG;
-    char key[WR_IMAGE_KEY_LEN], name[WR_PATH_CAP];
-    if (!wr_epub_key(b, key)) return WR_ERR_INVALID_ARG;
-    if (!wr_cache_path(c, key, "epub", name)) return WR_ERR_STORAGE;
-    if (strlen(name) >= cap) return WR_ERR_INVALID_ARG;
-    strcpy(out, name);
-    return WR_OK;
+    char vdir[WR_PATH_CAP];
+    wr_err_t rc = wr_store_version_dir(c, b, vdir, sizeof(vdir));
+    if (rc != WR_OK) return rc;
+    int n = snprintf(out, cap, "%s/book.epub", vdir);
+    return (n > 0 && (size_t)n < cap) ? WR_OK : WR_ERR_INVALID_ARG;
 }
 
 bool wr_offline_key(const wr_book_t *b, int32_t uid, char key[WR_IMAGE_KEY_LEN]) {
@@ -54,10 +39,7 @@ bool wr_offline_key(const wr_book_t *b, int32_t uid, char key[WR_IMAGE_KEY_LEN])
 wr_err_t ep_path(wr_client_t *c, const wr_book_t *b, int32_t uid, char path[WR_PATH_CAP]) {
     if (uid == -1) return wr_epub_path(c, b, path, WR_PATH_CAP);
     if (!c || !b || !*b->book_id || uid < 0) return WR_ERR_INVALID_ARG;
-    if (!wr_client_is_logged_in(c)) return WR_ERR_NOT_LOGGED_IN;
-    char key[WR_IMAGE_KEY_LEN];
-    if (!wr_offline_key(b, uid, key)) return WR_ERR_INVALID_ARG;
-    return wr_cache_path(c, key, "wrc", path) ? WR_OK : WR_ERR_STORAGE;
+    return wr_store_chapter_path(c, b, uid, "wrc", path, WR_PATH_CAP);
 }
 
 wr_err_t wr_offline_path(wr_client_t *c, const wr_book_t *b, int32_t uid, char *out, size_t cap) {
@@ -80,22 +62,23 @@ wr_err_t wr_offline_stat(wr_client_t *c, const wr_book_t *b, int32_t uid,
     if (!f) return WR_ERR_STORAGE;
     uint8_t *buf = wr_alloc(&c->hal, EP_BLOCK);
     if (!buf) { fclose(f); return WR_ERR_NOMEM; }
-    uint32_t size = 0, crc = UINT32_MAX;
+    uint32_t size = 0, crc = 0;
     size_t n;
     while ((n = fread(buf, 1, EP_BLOCK, f))) {
         if (n > INT32_MAX - size) { rc = WR_ERR_ARCHIVE; break; }
         size += (uint32_t)n;
-        crc = checksum(crc, buf, n);
+        crc = wr_crc32(crc, buf, n);
     }
     if (ferror(f) || !size) rc = WR_ERR_STORAGE;
     wr_free(&c->hal, buf);
     fclose(f);
-    if (rc == WR_OK) { *bytes = size; *crc32 = ~crc; }
+    if (rc == WR_OK) { *bytes = size; *crc32 = crc; }
     return rc;
 }
 
 bool ep_open(ep_zip_t *z, const char *path) {
-    if (strlen(path) + 6 > sizeof(z->output.temp)) return false;
+    if (!path || strlen(path) + 6 > sizeof(z->output.temp)) return false;
+    if (!wr_ensure_parent_dir(path)) return false;
     strcpy(z->output.path, path);
     snprintf(z->output.temp, sizeof(z->output.temp), "%s.part", path);
     z->output.fp = fopen(z->output.temp, "w+b");
@@ -114,7 +97,7 @@ bool ep_start(ep_zip_t *z, const char *name) {
     strcpy(z->name, name);
     uint8_t header[30] = {0x50,0x4b,3,4,20,0,0,0,0,0,0,0,33,0};
     put16(header + 26, (unsigned)len);
-    return fwrite(header, 1, sizeof(header), out) == sizeof(header) && fputs(name, out) >= 0;
+    return fwrite(header, 1, sizeof(header), out) == sizeof(header) && fwrite(name, 1, len, out) == len;
 }
 
 bool ep_end(ep_zip_t *z) {
@@ -124,15 +107,15 @@ bool ep_end(ep_zip_t *z) {
     if (!len || end < 0 || end > INT32_MAX || ferror(out)) return false;
     long start = z->start + 30 + (long)len;
     if (end < start || fseek(out, start, SEEK_SET)) return false;
-    uint32_t size = (uint32_t)(end - start), crc = UINT32_MAX;
+    uint32_t size = (uint32_t)(end - start), crc = 0;
     for (uint32_t left = size; left;) {
         size_t n = left < EP_BLOCK ? left : EP_BLOCK;
         if (fread(z->block, 1, n, out) != n) return false;
-        crc = checksum(crc, z->block, n);
+        crc = wr_crc32(crc, z->block, n);
         left -= (uint32_t)n;
     }
     uint8_t central[46] = {0x50,0x4b,1,2,20,0,20,0,0,0,0,0,0,0,33,0};
-    put32(central + 16, ~crc);
+    put32(central + 16, crc);
     put32(central + 20, size);
     put32(central + 24, size);
     put16(central + 28, (unsigned)len);
@@ -140,7 +123,7 @@ bool ep_end(ep_zip_t *z) {
     if (fseek(out, z->start + 14, SEEK_SET) || fwrite(central + 16, 1, 12, out) != 12 ||
         fseek(out, end, SEEK_SET) || fseek(z->dir, 0, SEEK_END) ||
         fwrite(central, 1, sizeof(central), z->dir) != sizeof(central) ||
-        fputs(z->name, z->dir) < 0) return false;
+        fwrite(z->name, 1, len, z->dir) != len) return false;
     z->name[0] = 0;
     z->count++;
     return true;
@@ -184,14 +167,14 @@ static bool verify(ep_zip_t *z) {
             u32(h + 14) != crc || u32(h + 18) != left || u32(h + 22) != left ||
             u32(h + 26) != len || fread(actual, 1, len, f) != len || memcmp(name, actual, len))
             return false;
-        uint32_t sum = UINT32_MAX;
+        uint32_t sum = 0;
         while (left) {
             size_t n = left < EP_BLOCK ? left : EP_BLOCK;
             if (fread(z->block, 1, n, f) != n) return false;
-            sum = checksum(sum, z->block, n);
+            sum = wr_crc32(sum, z->block, n);
             left -= (uint32_t)n;
         }
-        if (~sum != crc) return false;
+        if (sum != crc) return false;
     }
     long pos = ftell(f);
     if (pos < 0 || fseek(z->dir, 0, SEEK_SET)) return false;
@@ -270,18 +253,18 @@ wr_err_t ep_stream(wr_client_t *c, const wr_book_t *b, int32_t uid, const char *
     if (rc != WR_OK) return rc;
     FILE *f = fopen(path, "rb");
     if (!f) return WR_ERR_STORAGE;
-    uint32_t left, expected, crc = UINT32_MAX;
+    uint32_t left, expected, crc = 0;
     if (!locate(f, name, &left, &expected) || !left) { fclose(f); return WR_ERR_ARCHIVE; }
     uint8_t *buf = wr_alloc(&c->hal, EP_BLOCK);
     if (!buf) rc = WR_ERR_NOMEM;
     while (rc == WR_OK && left) {
         size_t n = left < EP_BLOCK ? left : EP_BLOCK;
         if (fread(buf, 1, n, f) != n) { rc = WR_ERR_STORAGE; break; }
-        crc = checksum(crc, buf, n);
+        crc = wr_crc32(crc, buf, n);
         if (!cb(buf, n, ctx)) rc = WR_ERR_ABORTED;
         left -= (uint32_t)n;
     }
-    if (rc == WR_OK && ~crc != expected) rc = WR_ERR_ARCHIVE;
+    if (rc == WR_OK && crc != expected) rc = WR_ERR_ARCHIVE;
     wr_free(&c->hal, buf);
     fclose(f);
     return rc;

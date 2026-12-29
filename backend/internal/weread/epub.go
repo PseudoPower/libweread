@@ -48,6 +48,18 @@ func (c *Client) EPUBPath(b Book) (string, error) {
 	return C.GoString(&path[0]), nil
 }
 
+func (c *Client) AccountDir() (string, error) {
+	var path [640]C.char
+	if err := c.check(C.wr_store_account_dir(c.b.client, &path[0], C.size_t(len(path)))); err != nil {
+		return "", err
+	}
+	return C.GoString(&path[0]), nil
+}
+
+func (c *Client) MigrateV2() error {
+	return c.check(C.wr_store_migrate_v2(c.b.client))
+}
+
 func (c *Client) BeginEPUB(b Book, count int) (*Writer, error) {
 	n, err := nativeBook(b)
 	if err != nil {

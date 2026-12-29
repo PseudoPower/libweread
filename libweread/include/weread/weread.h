@@ -6,6 +6,7 @@
 #include "weread_reader.h"
 #include "weread_epub.h"
 #include "weread_offline.h"
+#include "weread_store.h"
 
 #ifdef __cplusplus
 extern "C" {

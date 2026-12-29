@@ -214,6 +214,8 @@ typedef struct {
 } wr_file_t;
 void wr_cache_key(const char *identity, char key[WR_IMAGE_KEY_LEN]);
 bool wr_cache_path(wr_client_t *c, const char *key, const char *ext, char *path);
+bool wr_ensure_parent_dir(const char *file_path);
+uint32_t wr_crc32(uint32_t crc, const uint8_t *p, size_t n);
 bool wr_file_begin(wr_file_t *f, const char *path);
 bool wr_file_end(wr_file_t *f, bool commit);
 wr_err_t wr_metadata_request(wr_client_t *c, const char *path, const char *request, wr_buf_t *out);

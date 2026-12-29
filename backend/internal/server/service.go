@@ -127,6 +127,9 @@ func (s *Server) switchClient(useDemo bool) error {
 			return err
 		}
 	}
+	if ok, _ := c.Session(); ok {
+		_ = c.MigrateV2()
+	}
 	if s.client != nil {
 		s.client.Close()
 	}
@@ -287,6 +290,9 @@ func (s *Server) login(ctx context.Context) {
 			stage = "wr_auth_login"
 			err = c.Login()
 			s.operation(stage, start, err)
+			if err == nil {
+				_ = c.MigrateV2()
+			}
 			break
 		}
 		stage = "wr_auth_poll_qr"

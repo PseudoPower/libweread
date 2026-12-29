@@ -72,14 +72,18 @@ static bool valid_file(FILE *fp) {
            !fseek(fp, 0, SEEK_SET);
 }
 
-static bool cached(wr_client_t *c, const char *key) {
+static bool cached_ext(wr_client_t *c, const char *key, const char *ext) {
     char path[WR_PATH_CAP];
-    if (!wr_cache_path(c, key, "img", path)) return false;
+    if (!wr_cache_path(c, key, ext, path)) return false;
     FILE *fp = fopen(path, "rb");
     if (!fp) return false;
     bool ok = valid_file(fp);
     fclose(fp);
     return ok;
+}
+
+static bool cached(wr_client_t *c, const char *key) {
+    return cached_ext(c, key, "img");
 }
 
 wr_err_t wr_image_read(wr_client_t *c, const char *key, wr_data_cb cb, void *ctx) {
@@ -88,6 +92,7 @@ wr_err_t wr_image_read(wr_client_t *c, const char *key, wr_data_cb cb, void *ctx
     char path[WR_PATH_CAP];
     if (!wr_cache_path(c, key, "img", path)) return WR_ERR_INVALID_ARG;
     FILE *fp = fopen(path, "rb");
+    if (!fp && wr_cache_path(c, key, "cover", path)) fp = fopen(path, "rb");
     if (!fp) return WR_ERR_STORAGE;
     wr_err_t rc = WR_ERR_ARCHIVE;
     if (valid_file(fp)) {
@@ -132,9 +137,10 @@ static bool write_data(const uint8_t *data, size_t n, void *ctx) {
     return true;
 }
 
-static transfer_t *begin(wr_client_t *c, const char *key, bool tar) {
+static transfer_t *begin(wr_client_t *c, const char *key, const char *ext) {
+    bool tar = strcmp(ext, "tar") == 0;
     char path[WR_PATH_CAP];
-    if (!wr_cache_path(c, key, tar ? "tar" : "img", path)) return NULL;
+    if (!wr_cache_path(c, key, ext, path)) return NULL;
     transfer_t *t = wr_alloc(&c->hal, sizeof(*t));
     if (!t) return NULL;
     memset(t, 0, sizeof(*t));
@@ -160,13 +166,14 @@ static void resource_header(const char *name, const char *value, void *ctx) {
         strcpy(t->redirect, value);
 }
 
-static wr_err_t fetch(wr_client_t *c, const char *url, const char *key, bool tar) {
+static wr_err_t fetch(wr_client_t *c, const char *url, const char *key, const char *ext) {
+    bool tar = strcmp(ext, "tar") == 0;
     char target[1024];
     if (strlen(url) >= sizeof(target)) return WR_ERR_INVALID_ARG;
     strcpy(target, url);
     for (int hop = 0; hop <= 2; hop++) {
         if (!allowed_url(target)) return WR_ERR_INVALID_ARG;
-        transfer_t *t = begin(c, key, tar);
+        transfer_t *t = begin(c, key, ext);
         if (!t) return WR_ERR_STORAGE;
         wr_http_resp_t resp = {0};
         wr_err_t rc = wr_http_get_resource(c, target, tar && hop == 0,
@@ -197,15 +204,15 @@ wr_err_t wr_book_cover(wr_client_t *c, const wr_book_t *book, char key[WR_IMAGE_
     if (!wr_client_is_logged_in(c)) return WR_ERR_NOT_LOGGED_IN;
     wr_clear_last_error(c);
     if (!wr_book_cover_key(book, key)) return WR_ERR_INVALID_ARG;
-    if (cached(c, key)) return WR_OK;
+    if (cached_ext(c, key, "cover")) return WR_OK;
     /* HttpsPicture.replaceCover in the Java client migrates the legacy CDN. */
     const char *legacy = "http://wfqqreader.3g.qq.com/";
     if (!strncmp(book->cover, legacy, strlen(legacy))) {
         char url[WR_MAX_COVER_URL_LEN + 16];
         snprintf(url, sizeof(url), "https://static.reader.qq.com/%s", book->cover + strlen(legacy));
-        return fetch(c, url, key, false);
+        return fetch(c, url, key, "cover");
     }
-    return fetch(c, book->cover, key, false);
+    return fetch(c, book->cover, key, "cover");
 }
 
 wr_image_reader_t *wr_images_new(wr_client_t *c, const wr_book_t *book, const wr_chapter_t *chapter,
@@ -300,7 +307,7 @@ void wr_images_embedded(wr_image_reader_t *r, const char *path, const uint8_t *d
         char *key = r->written[r->nwritten];
         image_key(r, name, key);
         if (cached(r->client, key)) return;
-        r->embedded = begin(r->client, key, false);
+        r->embedded = begin(r->client, key, "img");
         if (r->embedded) write_data(r->prefix, 8, r->embedded);
     }
     if (r->embedded && n) write_data(data, n, r->embedded);
@@ -431,7 +438,7 @@ static void unpack_images(wr_image_reader_t *r, FILE *fp, uint8_t *buf) {
                 continue;
             }
             if (fseek(fp, (long)start, SEEK_SET)) return;
-            transfer_t *t = begin(r->client, ref->info.key, false);
+            transfer_t *t = begin(r->client, ref->info.key, "img");
             if (!t) return;
             size_t remaining = size;
             while (remaining) {
@@ -448,7 +455,7 @@ static void load_tar(wr_image_reader_t *r) {
     wr_client_t *c = r->client;
     char path[WR_PATH_CAP];
     if (!wr_cache_path(c, r->scope, "tar", path) ||
-        fetch(c, r->chapter->tar, r->scope, true) != WR_OK) return;
+        fetch(c, r->chapter->tar, r->scope, "tar") != WR_OK) return;
     FILE *fp = fopen(path, "rb");
     if (fp) {
         uint8_t *buf = wr_alloc(&c->hal, IO_CHUNK);
@@ -477,7 +484,7 @@ bool wr_images_finish(wr_image_reader_t *r) {
     for (image_ref_t *ref = r->first; ref; ref = ref->next) {
         if (!ref->info.source && allowed_url(ref->src)) {
             if (cached(r->client, ref->info.key)) ref->info.source = WR_IMAGE_CACHE;
-            else if (requests++ < 8 && fetch(r->client, ref->src, ref->info.key, false) == WR_OK)
+            else if (requests++ < 8 && fetch(r->client, ref->src, ref->info.key, "img") == WR_OK)
                 ref->info.source = WR_IMAGE_REMOTE;
         }
         if (!ref->info.source) ref->info.key[0] = 0;

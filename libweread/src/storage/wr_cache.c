@@ -29,19 +29,29 @@ void wr_cache_key(const char *identity, char key[WR_IMAGE_KEY_LEN]) {
 }
 
 bool wr_cache_path(wr_client_t *c, const char *key, const char *ext, char *path) {
-    if (!c || !c->cache_dir[0] || !c->logged_in || !c->session.vid[0] || !key ||
+    if (!c || !c->cache_dir[0] || !c->logged_in || !c->session.vid[0] || !key || !ext || !*ext ||
         strlen(key) != WR_IMAGE_KEY_LEN - 1 || strspn(key, "0123456789abcdef") != strlen(key)) return false;
     char user[WR_IMAGE_KEY_LEN];
     wr_cache_key(c->session.vid, user);
-    int n = snprintf(path, WR_PATH_CAP, "%s/%s", c->cache_dir, user);
-    if (n < 0 || n >= WR_PATH_CAP || (mkdir(path, 0700) && errno != EEXIST)) return false;
-    int k = snprintf(path + n, WR_PATH_CAP - n, "/%s.%s", key, ext);
-    return k > 0 && k < WR_PATH_CAP - n;
+    int n = 0;
+    if (strcmp(ext, "cover") == 0) {
+        n = snprintf(path, WR_PATH_CAP, "%s/%s/covers/%s.img", c->cache_dir, user, key);
+    } else if (strcmp(ext, "img") == 0) {
+        n = snprintf(path, WR_PATH_CAP, "%s/%s/cache/img/%s.img", c->cache_dir, user, key);
+    } else if (strcmp(ext, "json") == 0) {
+        n = snprintf(path, WR_PATH_CAP, "%s/%s/cache/meta/%s.json", c->cache_dir, user, key);
+    } else if (strcmp(ext, "tar") == 0) {
+        n = snprintf(path, WR_PATH_CAP, "%s/%s/cache/tmp/%s.tar", c->cache_dir, user, key);
+    } else {
+        n = snprintf(path, WR_PATH_CAP, "%s/%s/cache/%s.%s", c->cache_dir, user, key, ext);
+    }
+    return n > 0 && n < WR_PATH_CAP;
 }
 
 bool wr_file_begin(wr_file_t *f, const char *path) {
     f->fp = NULL;
-    if (strlen(path) + 5 >= sizeof(f->temp)) return false;
+    if (!path || strlen(path) + 5 >= sizeof(f->temp)) return false;
+    if (!wr_ensure_parent_dir(path)) return false;
     strcpy(f->path, path);
     snprintf(f->temp, sizeof(f->temp), "%s.part", path);
     f->fp = fopen(f->temp, "wb");
@@ -91,18 +101,31 @@ static bool read_snapshot(wr_client_t *c, const char *path, wr_buf_t *out) {
 /* Only shelf/catalog callers opt in. Never cache auth, errors or chapter bodies.
  * Batch identifiers include the complete ordered list of requested book IDs. */
 wr_err_t wr_metadata_request(wr_client_t *c, const char *path, const char *request, wr_buf_t *out) {
-    char filename[WR_PATH_CAP], key[WR_IMAGE_KEY_LEN], identity[320], body_key[WR_IMAGE_KEY_LEN];
+    char *filename = NULL;
     bool cache = false;
     if (c->cache_dir[0] && c->logged_in) {
+        char body_key[WR_IMAGE_KEY_LEN], key[WR_IMAGE_KEY_LEN];
         wr_cache_key(request ? request : "", body_key);
-        int n = snprintf(identity, sizeof(identity), "%s|%s|%s", c->base_url, path, body_key);
-        if (n > 0 && n < (int)sizeof(identity)) {
-            wr_cache_key(identity, key);
-            cache = wr_cache_path(c, key, "json", filename);
-            if (cache && read_snapshot(c, filename, out)) return WR_OK;
+        size_t id_cap = strlen(c->base_url) + strlen(path) + WR_IMAGE_KEY_LEN + 8;
+        char *identity = wr_alloc(&c->hal, id_cap);
+        filename = wr_alloc(&c->hal, WR_PATH_CAP);
+        if (identity && filename) {
+            int n = snprintf(identity, id_cap, "%s|%s|%s", c->base_url, path, body_key);
+            if (n > 0 && (size_t)n < id_cap) {
+                wr_cache_key(identity, key);
+                cache = wr_cache_path(c, key, "json", filename);
+            }
+        }
+        wr_free(&c->hal, identity);
+        if (cache && read_snapshot(c, filename, out)) {
+            wr_free(&c->hal, filename);
+            return WR_OK;
         }
     }
-    if (c->metadata_max_age_ms == UINT32_MAX) return WR_ERR_STORAGE;
+    if (c->metadata_max_age_ms == UINT32_MAX) {
+        wr_free(&c->hal, filename);
+        return WR_ERR_STORAGE;
+    }
     wr_err_t rc = wr_http_request_json(c, request ? WR_HTTP_POST : WR_HTTP_GET,
                                        path, true, true, request, 0, out);
     wr_json_val_t root;
@@ -115,5 +138,6 @@ wr_err_t wr_metadata_request(wr_client_t *c, const char *path, const char *reque
         }
         wr_free(&c->hal, f);
     }
+    wr_free(&c->hal, filename);
     return rc;
 }

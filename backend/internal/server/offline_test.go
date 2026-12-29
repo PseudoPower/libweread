@@ -52,10 +52,13 @@ func TestOfflinePauseRestart(t *testing.T) {
 	s.Close()
 
 	// Only the chapter file, manifest and torn journal survive a restart.
-	files, _ := filepath.Glob(filepath.Join(root, "demo-cache", "*", "*"))
-	for _, file := range files {
+	filepath.WalkDir(filepath.Join(root, "demo-cache"), func(file string, e os.DirEntry, err error) error {
+		if err != nil || e.IsDir() {
+			return err
+		}
+		name := e.Name()
 		switch {
-		case strings.HasSuffix(file, ".offline.jsonl"):
+		case strings.HasPrefix(name, "offline.") && strings.HasSuffix(name, ".jsonl"):
 			f, err := os.OpenFile(file, os.O_WRONLY|os.O_APPEND, 0600)
 			if err != nil {
 				t.Fatal(err)
@@ -64,7 +67,7 @@ func TestOfflinePauseRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.Close()
-		case strings.HasSuffix(file, ".offline.json"), strings.HasSuffix(file, ".wrc"):
+		case (strings.HasPrefix(name, "offline.") && strings.HasSuffix(name, ".json")), strings.HasSuffix(name, ".wrc"):
 			data, err := os.ReadFile(file)
 			if err != nil || bytes.Contains(data, []byte("https://")) || bytes.Contains(data, []byte("accessToken")) {
 				t.Fatal(file, err)
@@ -74,7 +77,8 @@ func TestOfflinePauseRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-	}
+		return nil
+	})
 	s, h = open()
 	defer s.Close()
 	check(t, h, "POST", "/api/debug/network?offline=1", 200, `"networkOff":true`)
@@ -197,7 +201,13 @@ func TestOfflineDamageAndRetry(t *testing.T) {
 	}
 	// Damage only the image bytes, leaving the chapter body, file length and
 	// directory intact. The receipt must catch this before serving the text.
-	files, _ := filepath.Glob(filepath.Join(filepath.Dir(s.plan.path), "*.wrc"))
+	var files []string
+	filepath.WalkDir(filepath.Join(filepath.Dir(s.plan.path), "chapters"), func(p string, e os.DirEntry, err error) error {
+		if err == nil && !e.IsDir() && strings.HasSuffix(e.Name(), ".wrc") {
+			files = append(files, p)
+		}
+		return nil
+	})
 	damaged := false
 	for _, file := range files {
 		buf, err := os.ReadFile(file)

@@ -10,6 +10,7 @@ set(WR_CORE_SRCS
     src/api/wr_shelf.c
     src/api/wr_book.c
     src/storage/wr_cache.c
+    src/storage/wr_store.c
     src/download/wr_chapter.c
     src/download/wr_image.c
     src/reader/wr_xhtml.c

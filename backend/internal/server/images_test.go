@@ -95,7 +95,7 @@ func TestCacheRestartAndRefresh(t *testing.T) {
 	check(t, h, "GET", "/api/books/mist/chapters?refresh=1", 200, "hasTar")
 	check(t, h, "GET", "/api/debug/logs", 200, "/shelf/syncbook")
 	check(t, h, "GET", "/api/debug/logs", 200, "/book/chapterInfos")
-	files, _ := filepath.Glob(filepath.Join(dir, "demo-cache", "*", pic.Key+".img"))
+	files, _ := filepath.Glob(filepath.Join(dir, "demo-cache", "*", "cache", "img", pic.Key+".img"))
 	if len(files) != 1 {
 		t.Fatal(files)
 	}
@@ -178,9 +178,15 @@ func TestImageRequests(t *testing.T) {
 	if read(false).Key == pic.Key {
 		t.Fatal("new version shared image")
 	}
-	files, _ := filepath.Glob(filepath.Join(dir, "*", "*.part"))
-	if len(files) > 0 {
-		t.Fatal(files)
+	var partFiles []string
+	filepath.WalkDir(dir, func(p string, e os.DirEntry, err error) error {
+		if err == nil && !e.IsDir() && strings.HasSuffix(e.Name(), ".part") {
+			partFiles = append(partFiles, p)
+		}
+		return nil
+	})
+	if len(partFiles) > 0 {
+		t.Fatal(partFiles)
 	}
 }
 
@@ -278,7 +284,13 @@ func TestMalformedTarAndFallback(t *testing.T) {
 			} else if requests != 1 || data.Images[0].Source != "remote" {
 				t.Fatal(requests, data.Images)
 			}
-			files, _ := filepath.Glob(filepath.Join(dir, "*", "*"))
+			var files []string
+			filepath.WalkDir(dir, func(p string, e os.DirEntry, err error) error {
+				if err == nil && !e.IsDir() {
+					files = append(files, p)
+				}
+				return nil
+			})
 			if len(files) != 1 || filepath.Ext(files[0]) != ".img" {
 				t.Fatal(files)
 			}
