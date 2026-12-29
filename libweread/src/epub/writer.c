@@ -26,6 +26,7 @@ struct wr_epub_writer {
     char cover[4];
     int heading;
     bool has_content, new_para;
+    bool allow_missing_images;
     wr_err_t error;
 };
 
@@ -153,6 +154,11 @@ static bool image(const wr_image_ref_t *ref, void *ctx) {
     if (w->resolved >= w->refs) return false;
     picture_t *p = &w->images[w->resolved++];
     if (!*ref->key || !extension(w->c, ref->key, p->ext)) {
+        if (w->allow_missing_images) {
+            p->key[0] = '\0';
+            strcpy(p->ext, "png");
+            return true;
+        }
         w->error = WR_ERR_ARCHIVE;
         return false;
     }
@@ -246,7 +252,8 @@ static bool same_account(wr_epub_writer_t *w) {
            !strcmp(name, w->zip.output.path);
 }
 
-static wr_err_t write_chapter(wr_epub_writer_t *w, const wr_chapter_t *ch, bool offline) {
+static wr_err_t write_chapter_source(wr_epub_writer_t *w, const wr_chapter_t *ch,
+                                     bool offline, bool from_raw) {
     char name[EP_NAME];
     w->uid = ch->chapter_uid;
     w->refs = w->resolved = 0;
@@ -258,7 +265,9 @@ static wr_err_t write_chapter(wr_epub_writer_t *w, const wr_chapter_t *ch, bool 
     if (offline) fputs("<html><body>", f);
     else header(f, ch->title[0] ? ch->title : w->book.title);
     wr_reader_t reader = {.on_text=text, .on_image=image, .ctx=w};
-    wr_err_t rc = wr_export_chapter(w->c, &w->book, ch, &reader, element, offline);
+    wr_err_t rc = from_raw
+                      ? wr_unpack_raw_chapter(w->c, &w->book, ch->chapter_uid, &reader, element, false)
+                      : wr_export_chapter(w->c, &w->book, ch, &reader, element, offline);
     if (w->error) return w->error;
     if (rc != WR_OK) return w->error = rc;
     if (!w->has_content || w->resolved != w->refs) return w->error = WR_ERR_ARCHIVE;
@@ -272,11 +281,16 @@ static wr_err_t write_chapter(wr_epub_writer_t *w, const wr_chapter_t *ch, bool 
     if (end < 0 || fseek(f, end, SEEK_SET) || !ep_end(&w->zip)) return w->error = WR_ERR_STORAGE;
     for (size_t i = 0; i < w->refs; i++) {
         picture_t *p = &w->images[i];
+        if (!p->key[0]) continue;
         snprintf(name, sizeof(name), "OEBPS/images/i%ld-%u.%s", (long)w->uid, (unsigned)i, p->ext);
         if (!add_image(w, name, p->key)) return w->error = WR_ERR_STORAGE;
     }
     w->count++;
     return WR_OK;
+}
+
+static wr_err_t write_chapter(wr_epub_writer_t *w, const wr_chapter_t *ch, bool offline) {
+    return write_chapter_source(w, ch, offline, false);
 }
 
 wr_err_t wr_epub_add(wr_epub_writer_t *w, const wr_chapter_t *ch) {
@@ -438,6 +452,29 @@ wr_err_t wr_offline_save(wr_client_t *c, const wr_book_t *b, const wr_chapter_t 
             (void)wr_store_save_book_meta(c, b);
         }
     }
+    return rc;
+}
+
+wr_err_t wr_raw_chapter_unpack_to_wrc(wr_client_t *c, const wr_book_t *b, int32_t uid) {
+    if (!c || !b || !*b->book_id || uid < 0 ||
+        (b->format != WR_FORMAT_EPUB && b->format != WR_FORMAT_TXT)) return WR_ERR_INVALID_ARG;
+    if (!wr_client_is_logged_in(c)) return WR_ERR_NOT_LOGGED_IN;
+    char *path = wr_alloc(&c->hal, WR_PATH_CAP);
+    if (!path) return WR_ERR_NOMEM;
+    wr_err_t rc = ep_path(c, b, uid, path);
+    if (rc != WR_OK) { wr_free(&c->hal, path); return rc; }
+    wr_epub_writer_t *w = wr_alloc(&c->hal, sizeof(*w));
+    if (!w) { wr_free(&c->hal, path); return WR_ERR_NOMEM; }
+    memset(w, 0, sizeof(*w));
+    w->c = c;
+    w->book = *b;
+    w->allow_missing_images = true;
+    wr_chapter_t ch;
+    memset(&ch, 0, sizeof(ch));
+    ch.chapter_uid = uid;
+    rc = ep_open(&w->zip, path) ? write_chapter_source(w, &ch, true, true) : WR_ERR_STORAGE;
+    if (!dispose(w, rc == WR_OK) && rc == WR_OK) rc = WR_ERR_STORAGE;
+    wr_free(&c->hal, path);
     return rc;
 }
 

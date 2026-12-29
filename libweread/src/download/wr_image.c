@@ -488,7 +488,27 @@ bool wr_images_finish(wr_image_reader_t *r) {
                 ref->info.source = WR_IMAGE_REMOTE;
         }
         if (!ref->info.source) ref->info.key[0] = 0;
-        if (!r->reader->on_image(&ref->info, r->reader->ctx)) return false;
+        if (r->reader->on_image && !r->reader->on_image(&ref->info, r->reader->ctx)) return false;
+    }
+    return true;
+}
+
+/* Offline image resolution: only uses embedded images or already-cached .img files,
+ * never sends any network requests. */
+bool wr_images_finish_offline(wr_image_reader_t *r) {
+    for (image_ref_t *ref = r->first; ref; ref = ref->next) {
+        if (!*ref->src) {
+            ref->info.key[0] = 0;
+        } else if (cached(r->client, ref->info.key)) {
+            ref->info.source = WR_IMAGE_CACHE;
+            for (size_t i = 0; i < r->nwritten; i++) {
+                if (!strcmp(ref->info.key, r->written[i])) ref->info.source = WR_IMAGE_EMBEDDED;
+            }
+        } else {
+            ref->info.source = WR_IMAGE_MISSING;
+            ref->info.key[0] = 0;
+        }
+        if (r->reader->on_image && !r->reader->on_image(&ref->info, r->reader->ctx)) return false;
     }
     return true;
 }

@@ -1585,6 +1585,110 @@ static void test_store_v2(void) {
     ASSERT_EQ_INT(rm_rf(root), 0);
 }
 
+static bool test_wrz_element_cb(const wr_element_t *e, void *ctx) {
+    (void)e; (void)ctx;
+    return true;
+}
+
+static bool test_wrz_image_cb(const wr_image_ref_t *ref, void *ctx) {
+    (void)ref; (void)ctx;
+    return true;
+}
+
+static void test_raw_chapter_wrz(void) {
+    char root[128];
+    snprintf(root, sizeof(root), "/tmp/wr_wrz_%d", (int)getpid());
+    rm_rf(root);
+    ASSERT_EQ_INT(mkdir(root, 0700), 0);
+
+    mock_ctx_t m;
+    memset(&m, 0, sizeof(m));
+    wr_hal_t hal = {
+        .ctx = &m,
+        .http_request = mock_http,
+        .now_ms = mock_now_ms,
+        .random_bytes = mock_random,
+        .kv_get = mock_kv_get,
+        .kv_set = mock_kv_set,
+        .kv_del = mock_kv_del,
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    wr_session_t sess = { .vid = "888001", .access_token = "tok_new" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+
+    /* 1. Encrypted EPUB book: save .wrz online, then unpack to .wrc and read text offline */
+    wr_book_t epub_book = { .book_id = "B001", .title = "Encrypted Book", .version = 5, .format = WR_FORMAT_EPUB };
+    wr_chapter_t ch1 = { .chapter_uid = 1, .chapter_idx = 1, .title = "Chapter 1" };
+    /* wr_offline_save still refuses encrypted books */
+    ASSERT_EQ_INT(wr_offline_save(c, &epub_book, &ch1), WR_ERR_CRYPTO);
+    /* wr_raw_chapter_save accepts encrypted books and writes valid WRZ1 */
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &epub_book, &ch1), WR_OK);
+
+    uint32_t bytes = 0, crc = 0;
+    ASSERT_EQ_INT(wr_raw_chapter_stat(c, &epub_book, 1, &bytes, &crc), WR_OK);
+    ASSERT_TRUE(bytes > 20 && crc != 0);
+
+    /* Scan book sees 1 wrz chapter */
+    wr_store_book_stats_t stats = {0};
+    ASSERT_EQ_INT(wr_store_scan_book(c, &epub_book, &stats, NULL, NULL), WR_OK);
+    ASSERT_EQ_INT(stats.wrz_count, 1);
+    ASSERT_EQ_INT(stats.wrc_count, 0);
+
+    /* Go offline (force HTTP error) and unpack .wrz -> .wrc */
+    m.force_error_mode = 1;
+    ASSERT_EQ_INT(wr_raw_chapter_unpack_to_wrc(c, &epub_book, 1), WR_OK);
+
+    /* Read unpacked .wrc offline */
+    wr_buf_t out;
+    wr_buf_init(&out, NULL, 4096);
+    int headings = 0;
+    wr_reader_t rdr = { .on_text = append_text_cb, .on_image = test_wrz_image_cb, .ctx = &out };
+    ASSERT_EQ_INT(wr_offline_read_chapter(c, &epub_book, 1, &rdr, test_wrz_element_cb), WR_OK);
+    wr_buf_terminate(&out);
+    ASSERT_TRUE(strstr((const char *)out.data, "Title") != NULL);
+    ASSERT_TRUE(strstr((const char *)out.data, "Body Text") != NULL);
+    wr_buf_free(&out);
+
+    /* Read plain text directly from .wrz offline */
+    wr_buf_init(&out, NULL, 4096);
+    ASSERT_EQ_INT(wr_raw_chapter_read_text(c, &epub_book, 1, append_text_cb, &out), WR_OK);
+    wr_buf_terminate(&out);
+    ASSERT_EQ_STR((const char *)out.data, "Title\n\nBody Text");
+    wr_buf_free(&out);
+
+    /* 2. TXT book: save .wrz online, unpack to t.wrc offline */
+    m.force_error_mode = 0;
+    wr_book_t txt_book = { .book_id = "B002", .title = "TXT Book", .version = 2, .format = WR_FORMAT_TXT };
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &txt_book, &ch1), WR_OK);
+    m.force_error_mode = 1;
+    ASSERT_EQ_INT(wr_raw_chapter_unpack_to_wrc(c, &txt_book, 1), WR_OK);
+    wr_buf_init(&out, NULL, 4096);
+    ASSERT_EQ_INT(wr_raw_chapter_read_text(c, &txt_book, 1, append_text_cb, &out), WR_OK);
+    wr_buf_terminate(&out);
+    ASSERT_EQ_STR((const char *)out.data, "Hello TXT Reader");
+    wr_buf_free(&out);
+
+    /* 3. Corrupted .wrz fails CRC verification */
+    char wrz_p[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_raw_chapter_path(c, &epub_book, 1, wrz_p, sizeof(wrz_p)), WR_OK);
+    FILE *fp = fopen(wrz_p, "r+b");
+    ASSERT_TRUE(fp != NULL);
+    ASSERT_EQ_INT(fseek(fp, 20, SEEK_SET), 0);
+    int bch = fgetc(fp);
+    ASSERT_TRUE(bch != EOF);
+    ASSERT_EQ_INT(fseek(fp, 20, SEEK_SET), 0);
+    ASSERT_TRUE(fputc(bch ^ 0xFF, fp) != EOF);
+    fclose(fp);
+    ASSERT_EQ_INT(wr_raw_chapter_stat(c, &epub_book, 1, &bytes, &crc), WR_ERR_ARCHIVE);
+    ASSERT_EQ_INT(wr_raw_chapter_unpack_to_wrc(c, &epub_book, 1), WR_ERR_ARCHIVE);
+
+    (void)headings;
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
 int main(void) {
     RUN_TEST(test_sha256_and_anti_replay);
     RUN_TEST(test_base64_and_aes128);
@@ -1598,6 +1702,7 @@ int main(void) {
     RUN_TEST(test_keys_and_image_probe);
     RUN_TEST(test_book_update_progress);
     RUN_TEST(test_store_v2);
+    RUN_TEST(test_raw_chapter_wrz);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? 0 : 1;

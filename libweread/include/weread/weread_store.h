@@ -70,6 +70,7 @@ typedef struct {
     bool epub_ready;
     uint32_t wrc_count;
     uint32_t wrt_count;
+    uint32_t wrz_count;
     uint64_t total_bytes;
 } wr_store_book_stats_t;
 

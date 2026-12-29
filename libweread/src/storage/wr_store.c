@@ -190,9 +190,10 @@ wr_err_t wr_store_chapter_path(wr_client_t *c, const wr_book_t *book, int32_t ui
     wr_err_t rc = wr_store_version_dir(c, book, out, cap);
     if (rc != WR_OK) return rc;
     long bucket = (long)uid / 256L;
-    bool is_txt_wrc = (strcmp(ext, "wrc") == 0 && book->format == WR_FORMAT_TXT);
+    bool is_txt_ch = (book->format == WR_FORMAT_TXT &&
+                      (strcmp(ext, "wrc") == 0 || strcmp(ext, "wrz") == 0));
     return append_path(out, cap, "/chapters/%ld/%ld%s.%s",
-                       bucket, (long)uid, is_txt_wrc ? "t" : "", ext);
+                       bucket, (long)uid, is_txt_ch ? "t" : "", ext);
 }
 
 /* ============================================================================
@@ -1113,17 +1114,24 @@ wr_err_t wr_store_load_catalog(wr_client_t *c, const wr_book_t *book,
  * ========================================================================== */
 
 static bool parse_chapter_filename(const char *name, bool expect_txt, int32_t *uid_out,
-                                   bool *is_wrc_out, bool *is_bak_out) {
+                                   bool *is_wrc_out, bool *is_wrz_out, bool *is_bak_out) {
     if (!name || name[0] < '0' || name[0] > '9') return false;
     errno = 0;
     char *end = NULL;
     long v = strtol(name, &end, 10);
     if (errno != 0 || end == name || v < 0 || v > INT32_MAX) return false;
+    *is_wrc_out = false;
+    *is_wrz_out = false;
     *is_bak_out = false;
     if (expect_txt) {
         if (strcmp(end, "t.wrc") == 0) {
             *uid_out = (int32_t)v;
             *is_wrc_out = true;
+            return true;
+        }
+        if (strcmp(end, "t.wrz") == 0) {
+            *uid_out = (int32_t)v;
+            *is_wrz_out = true;
             return true;
         }
     } else {
@@ -1132,15 +1140,18 @@ static bool parse_chapter_filename(const char *name, bool expect_txt, int32_t *u
             *is_wrc_out = true;
             return true;
         }
+        if (strcmp(end, ".wrz") == 0) {
+            *uid_out = (int32_t)v;
+            *is_wrz_out = true;
+            return true;
+        }
     }
     if (strcmp(end, ".wrt") == 0) {
         *uid_out = (int32_t)v;
-        *is_wrc_out = false;
         return true;
     }
     if (strcmp(end, ".wrt.bak") == 0) {
         *uid_out = (int32_t)v;
-        *is_wrc_out = false;
         *is_bak_out = true;
         return true;
     }
@@ -1195,8 +1206,8 @@ wr_err_t wr_store_scan_book(wr_client_t *c, const wr_book_t *book,
             struct dirent *fde;
             while ((fde = readdir(bdir)) != NULL) {
                 int32_t uid = -1;
-                bool is_wrc = false, is_bak = false;
-                if (!parse_chapter_filename(fde->d_name, expect_txt, &uid, &is_wrc, &is_bak)) continue;
+                bool is_wrc = false, is_wrz = false, is_bak = false;
+                if (!parse_chapter_filename(fde->d_name, expect_txt, &uid, &is_wrc, &is_wrz, &is_bak)) continue;
                 if (is_bak) {
                     if (snprintf(s->aux, sizeof(s->aux), "%s/%ld.wrt", s->bpath, (long)uid) < (int)sizeof(s->aux) &&
                         stat(s->aux, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
@@ -1209,8 +1220,9 @@ wr_err_t wr_store_scan_book(wr_client_t *c, const wr_book_t *book,
                 uint32_t sz = (uint32_t)st.st_size;
                 local.total_bytes += sz;
                 if (is_wrc) local.wrc_count++;
+                else if (is_wrz) local.wrz_count++;
                 else local.wrt_count++;
-                if (cb && !cb(uid, is_wrc, sz, ctx)) {
+                if (cb && !cb(uid, is_wrc || is_wrz, sz, ctx)) {
                     closedir(bdir);
                     closedir(root);
                     wr_free(&c->hal, s);

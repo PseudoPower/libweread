@@ -227,10 +227,13 @@ void wr_images_free(wr_image_reader_t *r);
 bool wr_images_document(wr_image_reader_t *r, const char *path, const uint8_t *data, size_t len);
 void wr_images_embedded(wr_image_reader_t *r, const char *path, const uint8_t *data, size_t len);
 bool wr_images_finish(wr_image_reader_t *r);
+bool wr_images_finish_offline(wr_image_reader_t *r);
 bool wr_images_local(wr_image_reader_t *r, wr_image_source_t source);
 bool wr_images_complete(wr_image_reader_t *r);
 wr_err_t wr_export_chapter(wr_client_t *client, const wr_book_t *book,
                            const wr_chapter_t *chapter, const wr_reader_t *reader, wr_element_cb cb, bool offline);
+wr_err_t wr_unpack_raw_chapter(wr_client_t *client, const wr_book_t *book, int32_t uid,
+                               const wr_reader_t *reader, wr_element_cb cb, bool strip_html_only);
 void wr_images_set_element_cb(wr_image_reader_t *r, wr_element_cb on_element);
 bool wr_images_register(wr_image_reader_t *r, const char *src, const char *alt,
                         size_t offset, size_t *index);
