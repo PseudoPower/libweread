@@ -464,6 +464,38 @@ wr_err_t wr_sync_save_record(wr_client_t *client, const char *book_id, int32_t v
     return rc;
 }
 
+static bool sync_cloud_is_adoptable(const wr_progress_t *p) {
+    return p != NULL &&
+           p->present &&
+           p->chapter_uid >= 0 &&
+           p->chapter_idx >= 0 &&
+           p->chapter_offset >= 0 &&
+           (uint32_t)p->chapter_offset < WR_SYNC_MAX_TEXT_BYTES &&
+           p->percent >= 0 && p->percent <= 100 &&
+           p->updated >= 0;
+}
+
+static bool sync_observed_cloud_is_valid(const wr_progress_t *p) {
+    if (!p) return false;
+    if (p->present) {
+        return sync_cloud_is_adoptable(p);
+    }
+    return p->chapter_uid >= -1 &&
+           p->chapter_idx >= 0 &&
+           p->chapter_offset >= 0 &&
+           (uint32_t)p->chapter_offset < WR_SYNC_MAX_TEXT_BYTES &&
+           p->percent >= 0 && p->percent <= 100 &&
+           p->updated >= 0;
+}
+
+static bool pos_has_valid_summary_fields(const wr_position_t *p) {
+    return p != NULL &&
+           p->chapter > 0u && p->chapter <= p->chapters &&
+           p->chapters <= WR_SYNC_MAX_CHAPTERS &&
+           p->page > 0u && p->page <= p->pages &&
+           p->pages <= WR_SYNC_MAX_TEXT_BYTES;
+}
+
 wr_err_t wr_sync_queue_local(wr_client_t *client, const char *book_id, int32_t version,
                              const wr_sync_record_t *next, wr_sync_record_t *out_committed) {
     if (!client || !book_id || !book_id[0] || !next) return WR_ERR_INVALID_ARG;
@@ -478,6 +510,7 @@ wr_err_t wr_sync_queue_local(wr_client_t *client, const char *book_id, int32_t v
     if (!q) return WR_ERR_NOMEM;
     memset(q, 0, sizeof(*q));
     q->merged = *next;
+    q->merged.pending = true;
 
     uint32_t max_prev_seq = 0u;
     if (wr_sync_load_position(client, book_id, version, &q->prev_pos) == WR_OK) {
@@ -489,20 +522,24 @@ wr_err_t wr_sync_queue_local(wr_client_t *client, const char *book_id, int32_t v
         if (q->prev.local.sequence > max_prev_seq) {
             max_prev_seq = q->prev.local.sequence;
         }
-        if (q->prev.pending || !q->merged.known) {
+        /* Preserve any frozen or confirmed cloud baseline from disk (pending OR non-pending). */
+        if (q->prev.pending || q->prev.known || !q->merged.known) {
             q->merged.base  = q->prev.base;
             q->merged.known = q->prev.known;
         }
         if (q->prev.pending) {
             q->merged.pending = true;
             q->merged.blocked = q->prev.blocked;
-            int64_t sum_rt = (int64_t)q->prev.reading_time + (int64_t)q->merged.reading_time;
-            if (q->merged.reading_time < q->prev.reading_time) {
-                sum_rt = q->prev.reading_time;
+            if (q->merged.reading_time < 0) {
+                wr_free(&client->hal, q);
+                return WR_ERR_INVALID_ARG;
             }
+            int64_t sum_rt = (int64_t)q->prev.reading_time + (int64_t)q->merged.reading_time;
             if (sum_rt > WR_SYNC_MAX_READING_TIME) sum_rt = WR_SYNC_MAX_READING_TIME;
-            if (sum_rt < 0) sum_rt = 0;
             q->merged.reading_time = (int32_t)sum_rt;
+        } else if (q->prev.blocked) {
+            q->merged.pending = true;
+            q->merged.blocked = true;
         }
     }
 
@@ -524,6 +561,165 @@ wr_err_t wr_sync_queue_local(wr_client_t *client, const char *book_id, int32_t v
         *out_committed = q->merged;
     }
     wr_free(&client->hal, q);
+    return rc;
+}
+
+static wr_err_t sync_commit_cloud_adoption(wr_client_t *client, const char *book_id,
+                                           int32_t version,
+                                           const wr_position_t *local_pos,
+                                           const wr_progress_t *verified_cloud,
+                                           bool always_write_wrp,
+                                           wr_sync_record_t *out_committed) {
+    if (!client || !book_id || !book_id[0] || !sync_cloud_is_adoptable(verified_cloud)) {
+        return WR_ERR_INVALID_ARG;
+    }
+
+    typedef struct {
+        wr_sync_record_t prev_rec;
+        wr_sync_record_t rec;
+        wr_position_t    prev_pos;
+    } adopt_scratch_t;
+
+    adopt_scratch_t *s = wr_alloc(&client->hal, sizeof(*s));
+    if (!s) return WR_ERR_NOMEM;
+    memset(s, 0, sizeof(*s));
+
+    uint32_t max_prev_seq = 0u;
+    if (wr_sync_load_position(client, book_id, version, &s->prev_pos) == WR_OK) {
+        max_prev_seq = s->prev_pos.sequence;
+    }
+    if (wr_sync_load_record(client, book_id, version, &s->prev_rec) == WR_OK &&
+        s->prev_rec.local.sequence > max_prev_seq) {
+        max_prev_seq = s->prev_rec.local.sequence;
+    }
+
+    uint32_t fallback_ch = (verified_cloud->chapter_idx > 0 &&
+                            (uint32_t)verified_cloud->chapter_idx <= WR_SYNC_MAX_CHAPTERS)
+                               ? (uint32_t)verified_cloud->chapter_idx
+                               : 1u;
+    bool write_wrp = always_write_wrp;
+    bool use_local = false;
+
+    if (local_pos != NULL && local_pos->uid != -1) {
+        if (local_pos->uid != verified_cloud->chapter_uid ||
+            local_pos->offset >= WR_SYNC_MAX_TEXT_BYTES ||
+            local_pos->offset < (uint32_t)verified_cloud->chapter_offset ||
+            local_pos->updated < 0) {
+            wr_free(&client->hal, s);
+            return WR_ERR_INVALID_ARG;
+        }
+        if (pos_has_valid_summary_fields(local_pos)) {
+            s->rec.local = *local_pos;
+            use_local    = true;
+            write_wrp    = true;
+        } else if (summary_all_zero(local_pos)) {
+            s->rec.local.uid      = local_pos->uid;
+            s->rec.local.offset   = local_pos->offset;
+            s->rec.local.chapter  = fallback_ch;
+            s->rec.local.chapters = fallback_ch;
+            s->rec.local.page     = 1u;
+            s->rec.local.pages    = 1u;
+            s->rec.local.updated  = wr_sync_normalize_ts_sec(verified_cloud->updated);
+            use_local             = true;
+            write_wrp             = true;
+        } else {
+            wr_free(&client->hal, s);
+            return WR_ERR_INVALID_ARG;
+        }
+    }
+
+    if (!use_local) {
+        s->rec.local.uid      = verified_cloud->chapter_uid;
+        s->rec.local.offset   = (uint32_t)verified_cloud->chapter_offset;
+        s->rec.local.chapter  = fallback_ch;
+        s->rec.local.chapters = fallback_ch;
+        s->rec.local.page     = 1u;
+        s->rec.local.pages    = 1u;
+        s->rec.local.updated  = wr_sync_normalize_ts_sec(verified_cloud->updated);
+    }
+
+    if (write_wrp) {
+        if (s->rec.local.sequence <= max_prev_seq) {
+            if (max_prev_seq == UINT32_MAX) {
+                wr_free(&client->hal, s);
+                return WR_ERR_INVALID_ARG;
+            }
+            s->rec.local.sequence = max_prev_seq + 1u;
+        }
+    } else {
+        /* Not updating .wrp: keep sequence <= max_prev_seq so existing .wrp is not shadowed. */
+        s->rec.local.sequence = (max_prev_seq > 0u) ? max_prev_seq : 1u;
+    }
+
+    s->rec.units            = verified_cloud->chapter_offset;
+    s->rec.chapter_idx      = (verified_cloud->chapter_idx > 0)
+                                  ? verified_cloud->chapter_idx
+                                  : (int32_t)s->rec.local.chapter;
+    s->rec.chapter_progress = 0;
+    s->rec.book_progress    = verified_cloud->percent;
+    s->rec.reading_time     = 0;
+    s->rec.pending          = false;
+    s->rec.blocked          = false;
+    s->rec.known            = true;
+    s->rec.base             = *verified_cloud;
+
+    if (!wr_sync_record_is_valid(&s->rec)) {
+        wr_free(&client->hal, s);
+        return WR_ERR_INVALID_ARG;
+    }
+
+    wr_err_t rc = wr_sync_save_record(client, book_id, version, &s->rec, write_wrp);
+    if (rc == WR_OK && out_committed) {
+        *out_committed = s->rec;
+    }
+    wr_free(&client->hal, s);
+    return rc;
+}
+
+wr_err_t wr_sync_adopt_cloud(wr_client_t *client, const char *book_id, int32_t version,
+                             const wr_position_t *local_pos,
+                             const wr_progress_t *verified_cloud,
+                             wr_sync_record_t *out_committed) {
+    return sync_commit_cloud_adoption(client, book_id, version, local_pos,
+                                      verified_cloud, false, out_committed);
+}
+
+wr_err_t wr_sync_resolve_use_cloud(wr_client_t *client, const char *book_id, int32_t version,
+                                   const wr_position_t *cloud_local_pos,
+                                   const wr_progress_t *observed_cloud,
+                                   wr_sync_record_t *out_committed) {
+    return sync_commit_cloud_adoption(client, book_id, version, cloud_local_pos,
+                                      observed_cloud, true, out_committed);
+}
+
+wr_err_t wr_sync_resolve_keep_local(wr_client_t *client, const char *book_id, int32_t version,
+                                    const wr_progress_t *observed_cloud,
+                                    wr_sync_record_t *out_committed) {
+    if (!client || !book_id || !book_id[0] || !sync_observed_cloud_is_valid(observed_cloud)) {
+        return WR_ERR_INVALID_ARG;
+    }
+
+    wr_sync_record_t *rec = wr_alloc(&client->hal, sizeof(*rec));
+    if (!rec) return WR_ERR_NOMEM;
+    memset(rec, 0, sizeof(*rec));
+
+    wr_err_t rc = wr_sync_load_record(client, book_id, version, rec);
+    if (rc == WR_OK) {
+        rec->known   = true;
+        rec->base    = *observed_cloud;
+        rec->pending = true;
+        rec->blocked = false;
+        if (!wr_sync_record_is_valid(rec)) {
+            rc = WR_ERR_INVALID_ARG;
+        } else {
+            rc = wr_sync_save_record(client, book_id, version, rec, false);
+            if (rc == WR_OK && out_committed) {
+                *out_committed = *rec;
+            }
+        }
+    }
+
+    wr_free(&client->hal, rec);
     return rc;
 }
 

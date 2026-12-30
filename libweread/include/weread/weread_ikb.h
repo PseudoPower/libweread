@@ -97,6 +97,24 @@ wr_err_t wr_book_export_ikb(wr_client_t *client, const wr_book_t *book,
                             const char *dst_path,
                             const ikb_cover_input_t *cover_override);
 
+typedef struct {
+    int32_t         uid;
+    wr_ikc_source_t source;
+    wr_err_t        err;          /* WR_OK, or WR_ERR_ARCHIVE (corrupt), WR_ERR_STORAGE (I/O) */
+    uint16_t        ikc_flags;
+    uint32_t        slice_size;
+    uint32_t        text_raw_size;
+    uint16_t        image_count;
+} wr_ikc_chapter_status_t;
+
+typedef struct {
+    uint32_t book_ikb_opens;
+    uint32_t book_ikb_index_scans;
+    uint32_t book_ikb_header_reads;
+    uint32_t book_ikb_index_reads;
+    uint32_t standalone_ikc_checks;
+} wr_ikb_batch_stats_t;
+
 /* Non-blocking chapter lookup for synchronous UI / open_chapter paths (§2.2, §6.2):
  *   1. standalone <uid>[t].ikc       -> WR_OK, source = WR_IKC_SRC_IKC
  *   2. non-missing slice in book.ikb -> WR_OK, source = WR_IKC_SRC_BOOK_IKB
@@ -108,6 +126,25 @@ wr_err_t wr_book_export_ikb(wr_client_t *client, const wr_book_t *book,
  * cached data so callers never loop re-downloading a damaged file. */
 wr_err_t wr_ikb_resolve_chapter(wr_client_t *client, const wr_book_t *book,
                                 int32_t uid, wr_ikc_resolved_t *out);
+
+/* Single-pass batch chapter status query following the exact §2.2 priority above:
+ * opens <vdir>/book.ikb at most once, scans its index at most once via ikb_scan_index()
+ * without decoding chapter bodies or images, maps arbitrary catalog UID order in O(N log N),
+ * and publishes out_status[0..count-1] only after full index CRC and invariant verification.
+ * On book.ikb open/scan corruption or I/O error, closes the handle, discards provisional
+ * results (leaving no entry marked ready/complete), and returns WR_ERR_ARCHIVE or WR_ERR_STORAGE. */
+wr_err_t wr_ikb_resolve_chapters_batch(wr_client_t *client, const wr_book_t *book,
+                                       const int32_t *uids, size_t count,
+                                       wr_ikc_chapter_status_t *out_status,
+                                       wr_ikb_batch_stats_t *out_stats);
+
+/* Same as wr_ikb_resolve_chapters_batch(), with an optional ikb_io_t override for the
+ * book.ikb stream (primarily for deterministic I/O fault injection and instrumentation). */
+wr_err_t wr_ikb_resolve_chapters_batch_io(wr_client_t *client, const wr_book_t *book,
+                                          const int32_t *uids, size_t count,
+                                          const ikb_io_t *book_ikb_io_override,
+                                          wr_ikc_chapter_status_t *out_status,
+                                          wr_ikb_batch_stats_t *out_stats);
 
 /* Offline background materializer: if resolve finds WR_IKC_PENDING_EPUB,
  * WR_IKC_PENDING_WRC, or WR_IKC_PENDING_WRZ, migrates/unpacks to .ikc and resolves. */

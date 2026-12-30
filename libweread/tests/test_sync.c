@@ -73,12 +73,16 @@ static bool file_exists_reg(const char *path) {
 
 typedef struct {
     bool          net_fail_get;
+    int           fail_get_on_call; /* 1-based get_calls index to fail (0 = disabled) */
     bool          net_fail_post;
+    bool          apply_post_even_if_fail;
     bool          lag_after_post;
     wr_progress_t server_prog;
     int           get_calls;
     int           post_calls;
     char          last_post_body[2048];
+    void        (*on_post_inflight)(void *ctx);
+    void         *on_post_ctx;
 } sync_mock_t;
 
 static int64_t sync_mock_now_ms(void *ctx) {
@@ -108,7 +112,9 @@ static wr_err_t sync_mock_http(void *ctx, const wr_http_req_t *req,
 
     if (strstr(req->url, "/book/getProgress") != NULL) {
         m->get_calls++;
-        if (m->net_fail_get) return WR_ERR_HTTP;
+        if (m->net_fail_get || (m->fail_get_on_call > 0 && m->get_calls == m->fail_get_on_call)) {
+            return WR_ERR_HTTP;
+        }
 
         char json[512];
         if (!m->server_prog.present) {
@@ -129,7 +135,13 @@ static wr_err_t sync_mock_http(void *ctx, const wr_http_req_t *req,
 
     if (strstr(req->url, "/book/read") != NULL) {
         m->post_calls++;
-        if (m->net_fail_post) return WR_ERR_HTTP;
+        if (m->on_post_inflight) {
+            void (*cb)(void *) = m->on_post_inflight;
+            void *cb_arg = m->on_post_ctx;
+            m->on_post_inflight = NULL;
+            cb(cb_arg);
+        }
+        if (m->net_fail_post && !m->apply_post_even_if_fail) return WR_ERR_HTTP;
 
         size_t copy = req->body_len < sizeof(m->last_post_body) - 1u
                           ? req->body_len
@@ -148,6 +160,7 @@ static wr_err_t sync_mock_http(void *ctx, const wr_http_req_t *req,
                 m->server_prog.updated = 1735500000LL;
             }
         }
+        if (m->net_fail_post) return WR_ERR_HTTP;
         const char *ok_json = "{\"succ\":1}";
         on_body((const uint8_t *)ok_json, strlen(ok_json), cb_ctx);
         return WR_OK;
@@ -607,12 +620,578 @@ static void test_sync_state_machine(void) {
     wr_client_destroy(c);
 }
 
+/* ============================================================================
+ * 6. Plan B P1 Acceptance Suite (All 4 Scenarios: Verified Baseline & Conflicts)
+ * ========================================================================== */
+
+static wr_sync_record_t make_local_update(int32_t uid, uint32_t byte_off, int32_t units,
+                                          uint32_t page, int32_t reading_time) {
+    wr_sync_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.local.uid      = uid;
+    rec.local.offset   = byte_off;
+    rec.local.chapter  = 2;
+    rec.local.chapters = 10;
+    rec.local.page     = page;
+    rec.local.pages    = 20;
+    rec.local.sequence = 0; /* auto-incremented by wr_sync_queue_local */
+    rec.local.updated  = 1735500100LL;
+    rec.units            = units;
+    rec.chapter_idx      = 2;
+    rec.chapter_progress = 30;
+    rec.book_progress    = 25;
+    rec.reading_time     = reading_time;
+    rec.pending          = true;
+    rec.blocked          = false;
+    rec.known            = false;
+    return rec;
+}
+
+/* Scenario 1: No old WRQ -> adopt verified 600 -> queue 610 -> reload keeps base=600
+ * -> remote unchanged -> 1 POST of 610 -> readback matches -> advance base & clear flags. */
+static void test_p1_scenario1_adopt_verified_and_sync(void) {
+    char root[] = "/tmp/wr_sync_p1s1_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    sync_mock_t mock;
+    memset(&mock, 0, sizeof(mock));
+    mock.server_prog.present        = true;
+    mock.server_prog.chapter_uid    = 10;
+    mock.server_prog.chapter_idx    = 2;
+    mock.server_prog.chapter_offset = 600;
+    mock.server_prog.percent        = 25;
+    mock.server_prog.updated        = 1735490000LL;
+
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = sync_mock_http,
+        .now_ms = sync_mock_now_ms, .random_bytes = sync_mock_random
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    wr_session_t sess = { .vid = "20001", .access_token = "tok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+
+    wr_book_t book = {
+        .book_id = "B_SYNC", .version = 3, .format = WR_FORMAT_EPUB
+    };
+
+    /* Reject invalid/unverified cloud inputs before adoption */
+    wr_position_t pos_600 = {
+        .uid = 10, .offset = 900, .chapter = 2, .chapters = 10,
+        .page = 4, .pages = 20, .sequence = 0, .updated = 1735490000LL
+    };
+    wr_progress_t bad_cloud = { .present = false, .chapter_uid = 10, .chapter_offset = 600 };
+    wr_sync_record_t out = {0};
+    ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_SYNC", 3, &pos_600, NULL, &out), WR_ERR_INVALID_ARG);
+    ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_SYNC", 3, &pos_600, &bad_cloud, &out), WR_ERR_INVALID_ARG);
+    bad_cloud.present = true;
+    bad_cloud.chapter_uid = -1;
+    ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_SYNC", 3, &pos_600, &bad_cloud, &out), WR_ERR_INVALID_ARG);
+    bad_cloud.chapter_uid = 10;
+    bad_cloud.chapter_offset = -1;
+    ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_SYNC", 3, &pos_600, &bad_cloud, &out), WR_ERR_INVALID_ARG);
+    bad_cloud.chapter_offset = 600;
+    bad_cloud.percent = 101;
+    ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_SYNC", 3, &pos_600, &bad_cloud, &out), WR_ERR_INVALID_ARG);
+
+    /* Reject mismatched local_pos uid or UTF-8 offset < UTF-16 units */
+    wr_position_t bad_pos = pos_600;
+    bad_pos.uid = 11;
+    ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_SYNC", 3, &bad_pos, &mock.server_prog, &out), WR_ERR_INVALID_ARG);
+    bad_pos = pos_600;
+    bad_pos.offset = 599;
+    ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_SYNC", 3, &bad_pos, &mock.server_prog, &out), WR_ERR_INVALID_ARG);
+
+    /* Verify adopt_cloud with local_pos == NULL writes .wrq only (no .wrp) */
+    wr_progress_t verified = {0};
+    ASSERT_EQ_INT(wr_book_get_progress(c, "B_SYNC", &verified), WR_OK);
+    ASSERT_EQ_INT(mock.get_calls, 1);
+    ASSERT_TRUE(verified.present && verified.chapter_offset == 600);
+
+    ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_NO_WRP", 1, NULL, &verified, &out), WR_OK);
+    char no_wrp_path[WR_PATH_CAP], no_wrq_path[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_store_progress_path(c, "B_NO_WRP", 1, "wrp", no_wrp_path, sizeof(no_wrp_path)), WR_OK);
+    ASSERT_EQ_INT(wr_store_progress_path(c, "B_NO_WRP", 1, "wrq", no_wrq_path, sizeof(no_wrq_path)), WR_OK);
+    ASSERT_TRUE(!file_exists_reg(no_wrp_path));
+    ASSERT_TRUE(file_exists_reg(no_wrq_path));
+    ASSERT_TRUE(out.known && !out.pending && !out.blocked && out.base.chapter_offset == 600);
+
+    /* Adopt verified 600 with valid local_pos (no old WRQ/WRP) */
+    ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_SYNC", 3, &pos_600, &verified, &out), WR_OK);
+    ASSERT_TRUE(out.known && !out.pending && !out.blocked);
+    ASSERT_EQ_INT(out.base.chapter_offset, 600);
+    ASSERT_EQ_INT(out.local.sequence, 1);
+
+    /* User reads 600 -> 610; queue local update with known=false, empty base, pending=false */
+    wr_sync_record_t next_610 = make_local_update(10, 915, 610, 5, 25);
+    next_610.pending = false; /* queue_local must still enqueue as pending */
+    wr_sync_record_t queued = {0};
+    ASSERT_EQ_INT(wr_sync_queue_local(c, "B_SYNC", 3, &next_610, &queued), WR_OK);
+    ASSERT_TRUE(queued.known && queued.pending && !queued.blocked);
+    ASSERT_EQ_INT(queued.base.chapter_offset, 600);
+    ASSERT_EQ_INT(queued.units, 610);
+    ASSERT_EQ_INT(queued.local.sequence, 2);
+
+    /* Simulate restart: reload WRQ from disk and confirm frozen base=600 survived */
+    wr_sync_record_t disk = {0};
+    ASSERT_EQ_INT(wr_sync_load_record(c, "B_SYNC", 3, &disk), WR_OK);
+    ASSERT_TRUE(disk.known && disk.pending && !disk.blocked);
+    ASSERT_EQ_INT(disk.base.chapter_offset, 600);
+    ASSERT_EQ_INT(disk.units, 610);
+    ASSERT_EQ_INT(disk.local.offset, 915);
+
+    /* Remote unchanged at 600 -> exactly 1 POST of 610 + 1 initial GET + 1 readback GET */
+    int gets_before = mock.get_calls;
+    int posts_before = mock.post_calls;
+    wr_progress_t obs = {0};
+    wr_err_t rc = WR_OK;
+    wr_sync_outcome_t outcome = wr_sync_once(c, &book, &disk, "+08:00", "p1s1", NULL, NULL, &obs, &rc);
+    ASSERT_EQ_INT(outcome, WR_SYNC_CONFIRMED);
+    ASSERT_EQ_INT(rc, WR_OK);
+    ASSERT_EQ_INT(mock.get_calls - gets_before, 2);
+    ASSERT_EQ_INT(mock.post_calls - posts_before, 1);
+    ASSERT_EQ_INT(obs.chapter_offset, 610);
+    ASSERT_TRUE(strstr(mock.last_post_body, "\"chapterOffset\":610") != NULL);
+
+    /* Reconcile & persist, then reload WRQ: base=610, pending=false, blocked=false */
+    wr_sync_record_t sent = disk;
+    ASSERT_TRUE(wr_sync_reconcile(&disk, &sent, outcome, &obs));
+    ASSERT_EQ_INT(wr_sync_save_record(c, "B_SYNC", 3, &disk, false), WR_OK);
+
+    wr_sync_record_t reloaded = {0};
+    ASSERT_EQ_INT(wr_sync_load_record(c, "B_SYNC", 3, &reloaded), WR_OK);
+    ASSERT_TRUE(reloaded.known && !reloaded.pending && !reloaded.blocked);
+    ASSERT_EQ_INT(reloaded.base.chapter_offset, 610);
+    ASSERT_EQ_INT(reloaded.reading_time, 0);
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
+/* Scenario 2: Unknown baseline + remote has different pos, OR another device moves 600->650:
+ * Zero POSTs, preserves local pending record, marks blocked, reports WR_SYNC_CONFLICT.
+ * Plain queue_local cannot clear blocked; both keep_local & use_cloud resolutions work. */
+static void test_p1_scenario2_conflict_and_resolutions(void) {
+    char root[] = "/tmp/wr_sync_p1s2_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    sync_mock_t mock;
+    memset(&mock, 0, sizeof(mock));
+    mock.server_prog.present        = true;
+    mock.server_prog.chapter_uid    = 10;
+    mock.server_prog.chapter_idx    = 2;
+    mock.server_prog.chapter_offset = 650;
+    mock.server_prog.percent        = 28;
+    mock.server_prog.updated        = 1735495000LL;
+
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = sync_mock_http,
+        .now_ms = sync_mock_now_ms, .random_bytes = sync_mock_random
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    wr_session_t sess = { .vid = "20002", .access_token = "tok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+
+    wr_book_t book = {
+        .book_id = "B_SYNC", .version = 3, .format = WR_FORMAT_EPUB,
+        .progress_chapter_uid = 10, .progress_chapter_idx = 2,
+        .progress_chapter_offset = 650, .progress_percent = 28
+    };
+
+    /* Part A: Unknown baseline (no adopt_cloud) + remote already at 650 */
+    wr_sync_record_t q610 = make_local_update(10, 915, 610, 5, 40);
+    wr_sync_record_t disk = {0};
+    ASSERT_EQ_INT(wr_sync_queue_local(c, "B_SYNC", 3, &q610, &disk), WR_OK);
+    ASSERT_TRUE(!disk.known && disk.pending && !disk.blocked);
+
+    wr_progress_t obs = {0};
+    wr_err_t rc = WR_OK;
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &disk, "+08:00", "p1s2a", NULL, NULL, &obs, &rc),
+                  WR_SYNC_CONFLICT);
+    ASSERT_EQ_INT(mock.post_calls, 0);
+    ASSERT_EQ_INT(obs.chapter_offset, 650);
+
+    wr_sync_record_t sent = disk;
+    ASSERT_TRUE(wr_sync_reconcile(&disk, &sent, WR_SYNC_CONFLICT, &obs));
+    ASSERT_TRUE(disk.blocked && disk.pending);
+    ASSERT_EQ_INT(wr_sync_save_record(c, "B_SYNC", 3, &disk, false), WR_OK);
+
+    /* Plain wr_sync_queue_local MUST NOT clear blocked=true */
+    wr_sync_record_t q615 = make_local_update(10, 922, 615, 5, 10);
+    q615.blocked = false;
+    q615.known   = true; /* stale/unverified attempt must also be ignored */
+    q615.base    = mock.server_prog;
+    ASSERT_EQ_INT(wr_sync_queue_local(c, "B_SYNC", 3, &q615, &disk), WR_OK);
+    ASSERT_TRUE(disk.blocked && disk.pending && !disk.known);
+    ASSERT_EQ_INT(disk.units, 615);
+    ASSERT_EQ_INT(disk.reading_time, 50);
+
+    /* Automatic sync while blocked still sends ZERO POSTs */
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &disk, "+08:00", "p1s2a2", NULL, NULL, &obs, &rc),
+                  WR_SYNC_CONFLICT);
+    ASSERT_EQ_INT(mock.post_calls, 0);
+
+    /* Part B: Known baseline 600, another device moves remote 600 -> 650 */
+    wr_progress_t base_600 = {
+        .present = true, .chapter_uid = 10, .chapter_idx = 2,
+        .chapter_offset = 600, .percent = 25, .updated = 1735490000LL
+    };
+    wr_position_t pos_600 = {
+        .uid = 10, .offset = 900, .chapter = 2, .chapters = 10,
+        .page = 4, .pages = 20, .sequence = 0, .updated = 1735490000LL
+    };
+    ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_SYNC", 4, &pos_600, &base_600, &disk), WR_OK);
+    ASSERT_EQ_INT(wr_sync_queue_local(c, "B_SYNC", 4, &q610, &disk), WR_OK);
+    ASSERT_TRUE(disk.known && disk.base.chapter_offset == 600 && disk.pending && !disk.blocked);
+
+    book.version = 4;
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &disk, "+08:00", "p1s2b", NULL, NULL, &obs, &rc),
+                  WR_SYNC_CONFLICT);
+    ASSERT_EQ_INT(mock.post_calls, 0);
+    ASSERT_EQ_INT(obs.chapter_offset, 650);
+
+    sent = disk;
+    ASSERT_TRUE(wr_sync_reconcile(&disk, &sent, WR_SYNC_CONFLICT, &obs));
+    ASSERT_TRUE(disk.blocked && disk.pending && disk.units == 610);
+    ASSERT_EQ_INT(wr_sync_save_record(c, "B_SYNC", 4, &disk, false), WR_OK);
+
+    /* Explicit Choice 1: Keep local -> updates base=650, clears blocked, keeps pending & local 610 */
+    wr_sync_record_t resolved = {0};
+    ASSERT_EQ_INT(wr_sync_resolve_keep_local(c, "B_SYNC", 4, &obs, &resolved), WR_OK);
+    ASSERT_TRUE(resolved.known && resolved.pending && !resolved.blocked);
+    ASSERT_EQ_INT(resolved.base.chapter_offset, 650);
+    ASSERT_EQ_INT(resolved.units, 610);
+    ASSERT_EQ_INT(resolved.reading_time, 40);
+
+    /* Reload from disk & sync -> pushes 610 once and confirms */
+    ASSERT_EQ_INT(wr_sync_load_record(c, "B_SYNC", 4, &disk), WR_OK);
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &disk, "+08:00", "p1s2_keep", NULL, NULL, &obs, &rc),
+                  WR_SYNC_CONFIRMED);
+    ASSERT_EQ_INT(mock.post_calls, 1);
+    ASSERT_EQ_INT(obs.chapter_offset, 610);
+    sent = disk;
+    ASSERT_TRUE(wr_sync_reconcile(&disk, &sent, WR_SYNC_CONFIRMED, &obs));
+    ASSERT_EQ_INT(wr_sync_save_record(c, "B_SYNC", 4, &disk, false), WR_OK);
+    ASSERT_TRUE(disk.known && !disk.pending && !disk.blocked && disk.base.chapter_offset == 610);
+
+    /* Explicit Choice 2: Trigger another conflict (remote jumps 610->650 while local queued 620)
+     * -> resolve_use_cloud adopts 650 in .wrp + .wrq -> subsequent read 650->660 syncs cleanly! */
+    wr_sync_record_t q620 = make_local_update(10, 930, 620, 6, 15);
+    ASSERT_EQ_INT(wr_sync_queue_local(c, "B_SYNC", 4, &q620, &disk), WR_OK);
+    mock.server_prog.chapter_offset = 650;
+    mock.server_prog.percent        = 28;
+    mock.server_prog.updated        = 1735500500LL;
+
+    int posts_before = mock.post_calls;
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &disk, "+08:00", "p1s2_c2", NULL, NULL, &obs, &rc),
+                  WR_SYNC_CONFLICT);
+    ASSERT_EQ_INT(mock.post_calls, posts_before);
+    sent = disk;
+    ASSERT_TRUE(wr_sync_reconcile(&disk, &sent, WR_SYNC_CONFLICT, &obs));
+    ASSERT_EQ_INT(wr_sync_save_record(c, "B_SYNC", 4, &disk, false), WR_OK);
+
+    wr_position_t pos_650 = {
+        .uid = 10, .offset = 980, .chapter = 2, .chapters = 10,
+        .page = 8, .pages = 20, .sequence = 0, .updated = 1735500500LL
+    };
+    ASSERT_EQ_INT(wr_sync_resolve_use_cloud(c, "B_SYNC", 4, &pos_650, &obs, &resolved), WR_OK);
+    ASSERT_TRUE(resolved.known && !resolved.pending && !resolved.blocked);
+    ASSERT_EQ_INT(resolved.base.chapter_offset, 650);
+    ASSERT_EQ_INT(resolved.units, 650);
+    ASSERT_EQ_INT(resolved.local.offset, 980);
+
+    wr_position_t loaded_pos = {0};
+    ASSERT_EQ_INT(wr_sync_load_position(c, "B_SYNC", 4, &loaded_pos), WR_OK);
+    ASSERT_EQ_INT(loaded_pos.offset, 980);
+
+    wr_sync_record_t q660 = make_local_update(10, 995, 660, 9, 20);
+    ASSERT_EQ_INT(wr_sync_queue_local(c, "B_SYNC", 4, &q660, &disk), WR_OK);
+    ASSERT_TRUE(disk.known && disk.pending && !disk.blocked && disk.base.chapter_offset == 650);
+
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &disk, "+08:00", "p1s2_use", NULL, NULL, &obs, &rc),
+                  WR_SYNC_CONFIRMED);
+    ASSERT_EQ_INT(mock.post_calls, posts_before + 1);
+    ASSERT_EQ_INT(obs.chapter_offset, 660);
+
+    /* Also verify resolve_keep_local accepts verified-empty cloud (stale shelf hint conflict) */
+    mock.server_prog.present = false;
+    mock.server_prog.chapter_uid = 0;
+    mock.server_prog.chapter_idx = 0;
+    mock.server_prog.chapter_offset = 0;
+    mock.server_prog.percent = 0;
+    mock.server_prog.updated = 0;
+    book.version = 5;
+    ASSERT_EQ_INT(wr_sync_queue_local(c, "B_SYNC", 5, &q610, &disk), WR_OK);
+    posts_before = mock.post_calls;
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &disk, "+08:00", "stale_hint", NULL, NULL, &obs, &rc),
+                  WR_SYNC_CONFLICT);
+    ASSERT_EQ_INT(mock.post_calls, posts_before);
+    ASSERT_TRUE(!obs.present);
+    ASSERT_EQ_INT(wr_sync_resolve_keep_local(c, "B_SYNC", 5, &obs, &disk), WR_OK);
+    ASSERT_TRUE(disk.known && !disk.base.present && disk.pending && !disk.blocked);
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &disk, "+08:00", "stale_hint_ok", NULL, NULL, &obs, &rc),
+                  WR_SYNC_CONFIRMED);
+    ASSERT_EQ_INT(mock.post_calls, posts_before + 1);
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
+/* Scenario 3: Local advances 610 -> 620 while 610 POST is in flight.
+ * 610 ack advances base=610, preserves local=620 & pending=true across restart;
+ * old ack NEVER rolls back local position; next sync pushes 620 cleanly. */
+typedef struct {
+    wr_client_t *client;
+    bool         queued_ok;
+} inflight_advance_ctx_t;
+
+static void on_inflight_advance_to_620(void *ctx) {
+    inflight_advance_ctx_t *ic = (inflight_advance_ctx_t *)ctx;
+    wr_sync_record_t q620 = make_local_update(10, 930, 620, 6, 15);
+    wr_sync_record_t out = {0};
+    ic->queued_ok = (wr_sync_queue_local(ic->client, "B_SYNC", 3, &q620, &out) == WR_OK) &&
+                    out.known && out.base.chapter_offset == 600 &&
+                    out.units == 620 && out.reading_time == 35 && out.local.sequence == 3;
+}
+
+static void test_p1_scenario3_inflight_advance_no_rollback(void) {
+    char root[] = "/tmp/wr_sync_p1s3_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    sync_mock_t mock;
+    memset(&mock, 0, sizeof(mock));
+    mock.server_prog.present        = true;
+    mock.server_prog.chapter_uid    = 10;
+    mock.server_prog.chapter_idx    = 2;
+    mock.server_prog.chapter_offset = 600;
+    mock.server_prog.percent        = 25;
+    mock.server_prog.updated        = 1735490000LL;
+
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = sync_mock_http,
+        .now_ms = sync_mock_now_ms, .random_bytes = sync_mock_random
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    wr_session_t sess = { .vid = "20003", .access_token = "tok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+
+    wr_book_t book = { .book_id = "B_SYNC", .version = 3, .format = WR_FORMAT_EPUB };
+    wr_position_t pos_600 = {
+        .uid = 10, .offset = 900, .chapter = 2, .chapters = 10,
+        .page = 4, .pages = 20, .sequence = 0, .updated = 1735490000LL
+    };
+    ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_SYNC", 3, &pos_600, &mock.server_prog, NULL), WR_OK);
+
+    wr_sync_record_t q610 = make_local_update(10, 915, 610, 5, 20);
+    wr_sync_record_t sent = {0};
+    ASSERT_EQ_INT(wr_sync_queue_local(c, "B_SYNC", 3, &q610, &sent), WR_OK);
+    ASSERT_EQ_INT(sent.local.sequence, 2);
+
+    /* Hook: while POST(610) is in flight, user turns page to 620 (+15s -> 35s total) */
+    inflight_advance_ctx_t ic = { .client = c, .queued_ok = false };
+    mock.on_post_inflight = on_inflight_advance_to_620;
+    mock.on_post_ctx      = &ic;
+
+    wr_progress_t obs = {0};
+    wr_err_t rc = WR_OK;
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &sent, "+08:00", "p1s3_610", NULL, NULL, &obs, &rc),
+                  WR_SYNC_CONFIRMED);
+    ASSERT_TRUE(ic.queued_ok);
+    ASSERT_EQ_INT(mock.post_calls, 1);
+    ASSERT_EQ_INT(obs.chapter_offset, 610);
+
+    /* Reload disk (now at 620), reconcile 610 ack, persist & reload (simulate restart) */
+    wr_sync_record_t disk = {0};
+    ASSERT_EQ_INT(wr_sync_load_record(c, "B_SYNC", 3, &disk), WR_OK);
+    ASSERT_EQ_INT(disk.units, 620);
+    ASSERT_TRUE(wr_sync_reconcile(&disk, &sent, WR_SYNC_CONFIRMED, &obs));
+    ASSERT_TRUE(disk.known && disk.pending && !disk.blocked);
+    ASSERT_EQ_INT(disk.base.chapter_offset, 610);
+    ASSERT_EQ_INT(disk.units, 620);
+    ASSERT_EQ_INT(disk.local.offset, 930);
+    ASSERT_EQ_INT(disk.local.sequence, 3);
+    ASSERT_EQ_INT(disk.reading_time, 15);
+    ASSERT_EQ_INT(wr_sync_save_record(c, "B_SYNC", 3, &disk, false), WR_OK);
+
+    /* Post-restart reload: local position MUST still be 620 (never rolled back to 610!) */
+    wr_position_t pos_after = {0};
+    wr_sync_record_t rec_after = {0};
+    ASSERT_EQ_INT(wr_sync_load_position(c, "B_SYNC", 3, &pos_after), WR_OK);
+    ASSERT_EQ_INT(wr_sync_load_record(c, "B_SYNC", 3, &rec_after), WR_OK);
+    ASSERT_EQ_INT(pos_after.offset, 930);
+    ASSERT_EQ_INT(pos_after.sequence, 3);
+    ASSERT_TRUE(rec_after.pending && rec_after.known && rec_after.base.chapter_offset == 610);
+    ASSERT_EQ_INT(rec_after.units, 620);
+
+    /* Next sync pushes 620 cleanly and clears pending */
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &rec_after, "+08:00", "p1s3_620", NULL, NULL, &obs, &rc),
+                  WR_SYNC_CONFIRMED);
+    ASSERT_EQ_INT(mock.post_calls, 2);
+    ASSERT_EQ_INT(obs.chapter_offset, 620);
+    sent = rec_after;
+    ASSERT_TRUE(wr_sync_reconcile(&rec_after, &sent, WR_SYNC_CONFIRMED, &obs));
+    ASSERT_TRUE(rec_after.known && !rec_after.pending && !rec_after.blocked);
+    ASSERT_EQ_INT(rec_after.base.chapter_offset, 620);
+    ASSERT_EQ_INT(rec_after.reading_time, 0);
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
+/* Scenario 4: Initial GET failure, POST failure (unapplied & applied-but-dropped),
+ * and readback failure / lag. Never treats failure as empty progress, never clears
+ * pending prematurely, and retry checks server first to avoid duplicate POSTs. */
+static void test_p1_scenario4_failures_and_idempotent_retry(void) {
+    char root[] = "/tmp/wr_sync_p1s4_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    sync_mock_t mock;
+    memset(&mock, 0, sizeof(mock));
+    mock.server_prog.present        = true;
+    mock.server_prog.chapter_uid    = 10;
+    mock.server_prog.chapter_idx    = 2;
+    mock.server_prog.chapter_offset = 600;
+    mock.server_prog.percent        = 25;
+    mock.server_prog.updated        = 1735490000LL;
+
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = sync_mock_http,
+        .now_ms = sync_mock_now_ms, .random_bytes = sync_mock_random
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    wr_session_t sess = { .vid = "20004", .access_token = "tok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+
+    wr_book_t book = { .book_id = "B_SYNC", .version = 3, .format = WR_FORMAT_EPUB };
+    wr_position_t pos_600 = {
+        .uid = 10, .offset = 900, .chapter = 2, .chapters = 10,
+        .page = 4, .pages = 20, .sequence = 0, .updated = 1735490000LL
+    };
+    ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_SYNC", 3, &pos_600, &mock.server_prog, NULL), WR_OK);
+
+    wr_sync_record_t q610 = make_local_update(10, 915, 610, 5, 25);
+    wr_sync_record_t disk = {0};
+    ASSERT_EQ_INT(wr_sync_queue_local(c, "B_SYNC", 3, &q610, &disk), WR_OK);
+
+    /* (a) Initial GET fails: out_observed untouched (never treated as empty), 0 POSTs, pending stays */
+    mock.net_fail_get = true;
+    wr_progress_t sentinel = {
+        .present = true, .chapter_uid = 777, .chapter_offset = 777
+    };
+    wr_progress_t obs = sentinel;
+    wr_err_t rc = WR_OK;
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &disk, "+08:00", "p1s4a", NULL, NULL, &obs, &rc),
+                  WR_SYNC_RETRY);
+    ASSERT_EQ_INT(rc, WR_ERR_HTTP);
+    ASSERT_EQ_INT(mock.post_calls, 0);
+    ASSERT_TRUE(obs.present && obs.chapter_uid == 777); /* untouched */
+    ASSERT_TRUE(!wr_sync_reconcile(&disk, &disk, WR_SYNC_RETRY, &obs));
+    ASSERT_TRUE(disk.pending && !disk.blocked);
+    mock.net_fail_get = false;
+
+    /* (b) POST fails before reaching server: pending stays true */
+    mock.net_fail_post = true;
+    mock.apply_post_even_if_fail = false;
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &disk, "+08:00", "p1s4b", NULL, NULL, &obs, &rc),
+                  WR_SYNC_RETRY);
+    ASSERT_EQ_INT(rc, WR_ERR_HTTP);
+    ASSERT_EQ_INT(mock.post_calls, 1);
+    ASSERT_EQ_INT(mock.server_prog.chapter_offset, 600);
+    ASSERT_TRUE(!wr_sync_reconcile(&disk, &disk, WR_SYNC_RETRY, &obs));
+    ASSERT_TRUE(disk.pending);
+
+    /* (c) POST applies 610 on server but HTTP response drops -> retry checks server first
+     * and confirms with ZERO duplicate POSTs! */
+    mock.net_fail_post = true;
+    mock.apply_post_even_if_fail = true;
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &disk, "+08:00", "p1s4c", NULL, NULL, &obs, &rc),
+                  WR_SYNC_RETRY);
+    ASSERT_EQ_INT(mock.post_calls, 2);
+    ASSERT_EQ_INT(mock.server_prog.chapter_offset, 610);
+    ASSERT_TRUE(!wr_sync_reconcile(&disk, &disk, WR_SYNC_RETRY, &obs));
+    ASSERT_TRUE(disk.pending);
+
+    mock.net_fail_post = false;
+    mock.apply_post_even_if_fail = false;
+    int posts_before = mock.post_calls;
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &disk, "+08:00", "p1s4c_retry", NULL, NULL, &obs, &rc),
+                  WR_SYNC_CONFIRMED);
+    ASSERT_EQ_INT(mock.post_calls, posts_before); /* ZERO duplicate POSTs! */
+    ASSERT_EQ_INT(obs.chapter_offset, 610);
+    wr_sync_record_t sent = disk;
+    ASSERT_TRUE(wr_sync_reconcile(&disk, &sent, WR_SYNC_CONFIRMED, &obs));
+    ASSERT_EQ_INT(wr_sync_save_record(c, "B_SYNC", 3, &disk, false), WR_OK);
+    ASSERT_TRUE(!disk.pending && disk.base.chapter_offset == 610);
+
+    /* (d) Readback GET fails after POST succeeded on 620 -> WR_SYNC_UNVERIFIED, pending stays;
+     * retry checks GET first and confirms with ZERO duplicate POSTs! */
+    wr_sync_record_t q620 = make_local_update(10, 930, 620, 6, 15);
+    ASSERT_EQ_INT(wr_sync_queue_local(c, "B_SYNC", 3, &q620, &disk), WR_OK);
+    mock.fail_get_on_call = mock.get_calls + 2; /* 1st GET succeeds, 2nd (readback) GET fails */
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &disk, "+08:00", "p1s4d", NULL, NULL, &obs, &rc),
+                  WR_SYNC_UNVERIFIED);
+    ASSERT_EQ_INT(rc, WR_ERR_HTTP);
+    ASSERT_EQ_INT(mock.server_prog.chapter_offset, 620);
+    ASSERT_TRUE(!wr_sync_reconcile(&disk, &disk, WR_SYNC_UNVERIFIED, &obs));
+    ASSERT_TRUE(disk.pending);
+
+    mock.fail_get_on_call = 0;
+    posts_before = mock.post_calls;
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &disk, "+08:00", "p1s4d_retry", NULL, NULL, &obs, &rc),
+                  WR_SYNC_CONFIRMED);
+    ASSERT_EQ_INT(mock.post_calls, posts_before); /* ZERO duplicate POSTs! */
+    ASSERT_EQ_INT(obs.chapter_offset, 620);
+    sent = disk;
+    ASSERT_TRUE(wr_sync_reconcile(&disk, &sent, WR_SYNC_CONFIRMED, &obs));
+    ASSERT_EQ_INT(wr_sync_save_record(c, "B_SYNC", 3, &disk, false), WR_OK);
+    ASSERT_TRUE(!disk.pending && disk.base.chapter_offset == 620);
+
+    /* (e) Readback lags after POST on 630 -> WR_SYNC_UNVERIFIED, pending stays;
+     * once server propagation finishes, retry confirms with ZERO duplicate POSTs! */
+    wr_sync_record_t q630 = make_local_update(10, 945, 630, 7, 10);
+    ASSERT_EQ_INT(wr_sync_queue_local(c, "B_SYNC", 3, &q630, &disk), WR_OK);
+    mock.lag_after_post = true;
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &disk, "+08:00", "p1s4e", NULL, NULL, &obs, &rc),
+                  WR_SYNC_UNVERIFIED);
+    ASSERT_EQ_INT(rc, WR_OK);
+    ASSERT_EQ_INT(obs.chapter_offset, 620);
+    ASSERT_TRUE(!wr_sync_reconcile(&disk, &disk, WR_SYNC_UNVERIFIED, &obs));
+    ASSERT_TRUE(disk.pending);
+
+    /* Server finishes applying 630 before retry */
+    mock.lag_after_post = false;
+    mock.server_prog.chapter_offset = 630;
+    mock.server_prog.updated        = 1735500999LL;
+    posts_before = mock.post_calls;
+    ASSERT_EQ_INT(wr_sync_once(c, &book, &disk, "+08:00", "p1s4e_retry", NULL, NULL, &obs, &rc),
+                  WR_SYNC_CONFIRMED);
+    ASSERT_EQ_INT(mock.post_calls, posts_before); /* ZERO duplicate POSTs! */
+    ASSERT_EQ_INT(obs.chapter_offset, 630);
+    sent = disk;
+    ASSERT_TRUE(wr_sync_reconcile(&disk, &sent, WR_SYNC_CONFIRMED, &obs));
+    ASSERT_TRUE(!disk.pending && !disk.blocked && disk.base.chapter_offset == 630);
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
 int main(void) {
     RUN_TEST(test_wrp_wire_formats);
     RUN_TEST(test_wrq_wire_and_invariants);
     RUN_TEST(test_atomic_persistence_and_wal_recovery);
     RUN_TEST(test_utf8_utf16_offsets);
     RUN_TEST(test_sync_state_machine);
+    RUN_TEST(test_p1_scenario1_adopt_verified_and_sync);
+    RUN_TEST(test_p1_scenario2_conflict_and_resolutions);
+    RUN_TEST(test_p1_scenario3_inflight_advance_no_rollback);
+    RUN_TEST(test_p1_scenario4_failures_and_idempotent_retry);
 
     printf("\nSummary: %d/%d sync tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? 0 : 1;

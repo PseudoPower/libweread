@@ -33,11 +33,6 @@ if(ESP_PLATFORM)
         esp_timer
         esp_rom
     )
-    idf_build_get_property(_wr_prefix __PREFIX)
-    idf_build_get_property(_wr_comp_targets BUILD_COMPONENT_TARGETS)
-    if("___${_wr_prefix}_inkbook" IN_LIST _wr_comp_targets)
-        list(APPEND _wr_requires inkbook)
-    endif()
     idf_component_register(
         SRCS
             ${WR_CORE_SRCS}
@@ -50,12 +45,28 @@ if(ESP_PLATFORM)
         REQUIRES
             ${_wr_requires}
     )
+    # Only executed in Pass 2 (idf_component_register returns early during Pass 1).
+    # When CONFIG_WR_WITH_IKB is disabled, libweread adds NO dependency on inkbook
+    # even if the inkbook component is present in the ESP-IDF project.
     if(CONFIG_WR_WITH_IKB)
-        if(NOT "___${_wr_prefix}_inkbook" IN_LIST _wr_comp_targets)
-            message(FATAL_ERROR "CONFIG_WR_WITH_IKB is enabled, but the 'inkbook' component is not in BUILD_COMPONENT_TARGETS")
+        idf_build_get_property(_wr_build_components BUILD_COMPONENTS)
+        if(NOT "inkbook" IN_LIST _wr_build_components)
+            message(FATAL_ERROR
+                "CONFIG_WR_WITH_IKB is enabled, but the 'inkbook' component is not in "
+                "BUILD_COMPONENTS. Add 'inkbook' to EXTRA_COMPONENT_DIRS/components "
+                "(and REQUIRES if trimming COMPONENTS) or set CONFIG_WR_WITH_IKB=n.")
+        endif()
+        idf_component_get_property(_wr_ikb_lib inkbook COMPONENT_LIB)
+        if(NOT _wr_ikb_lib)
+            message(FATAL_ERROR
+                "CONFIG_WR_WITH_IKB is enabled, but 'inkbook' did not expose COMPONENT_LIB.")
         endif()
         target_sources(${COMPONENT_LIB} PRIVATE src/ikc/wr_ikc.c)
         target_compile_definitions(${COMPONENT_LIB} PUBLIC WR_WITH_IKB=1)
+        # Attach via properties (exact same mechanism as ESP-IDF PUBLIC REQUIRES) so
+        # target resolution succeeds even if inkbook is processed later in Pass 2.
+        set_property(TARGET ${COMPONENT_LIB} APPEND PROPERTY LINK_LIBRARIES ${_wr_ikb_lib})
+        set_property(TARGET ${COMPONENT_LIB} APPEND PROPERTY INTERFACE_LINK_LIBRARIES ${_wr_ikb_lib})
     endif()
     target_compile_options(${COMPONENT_LIB} PRIVATE -std=gnu11 -Wall -Wextra)
     return()
@@ -68,38 +79,44 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
-set(_wr_default_inkbook_dir "")
-foreach(_wr_ikb_cand IN ITEMS
-    "${CMAKE_CURRENT_SOURCE_DIR}/../external/inkbook"
-    "${CMAKE_CURRENT_SOURCE_DIR}/external/inkbook"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../inkbook"
-)
-    if(EXISTS "${_wr_ikb_cand}/CMakeLists.txt")
-        set(_wr_default_inkbook_dir "${_wr_ikb_cand}")
-        break()
-    endif()
-endforeach()
-set(WEREAD_INKBOOK_DIR "${_wr_default_inkbook_dir}" CACHE PATH "Path to inkbook source directory")
-
-option(WR_WITH_IKB "Enable InkBook .ikc/.ikb support" ON)
+option(WR_WITH_IKB "Enable InkBook .ikc/.ikb support" OFF)
+set(WEREAD_INKBOOK_DIR "" CACHE PATH "Path to inkbook source directory (used only when WR_WITH_IKB=ON)")
 option(WEREAD_SANITIZE "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(WEREAD_BUILD_CLI "Build desktop/Raspberry Pi CLI reader" ON)
 option(WEREAD_BUILD_TESTS "Build offline unit tests" ON)
 
 if(WEREAD_SANITIZE)
-    set(IKB_SANITIZE ON CACHE BOOL "Propagated from WEREAD_SANITIZE" FORCE)
+    if(WR_WITH_IKB)
+        set(IKB_SANITIZE ON CACHE BOOL "Propagated from WEREAD_SANITIZE" FORCE)
+    endif()
     add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
     add_link_options(-fsanitize=address,undefined)
-else()
+elseif(WR_WITH_IKB)
     set(IKB_SANITIZE OFF CACHE BOOL "Propagated from WEREAD_SANITIZE" FORCE)
 endif()
 
 if(WR_WITH_IKB)
     if(NOT TARGET inkbook::ikb)
-        if(NOT WEREAD_INKBOOK_DIR OR NOT EXISTS "${WEREAD_INKBOOK_DIR}/CMakeLists.txt")
-            message(FATAL_ERROR "WR_WITH_IKB is ON, but inkbook was not found. Set WEREAD_INKBOOK_DIR or pass -DWR_WITH_IKB=OFF.")
+        set(_wr_ikb_dir "${WEREAD_INKBOOK_DIR}")
+        if(NOT _wr_ikb_dir)
+            foreach(_wr_ikb_cand IN ITEMS
+                "${CMAKE_CURRENT_SOURCE_DIR}/../external/inkbook"
+                "${CMAKE_CURRENT_SOURCE_DIR}/external/inkbook"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../../inkbook"
+            )
+                if(EXISTS "${_wr_ikb_cand}/CMakeLists.txt")
+                    set(_wr_ikb_dir "${_wr_ikb_cand}")
+                    break()
+                endif()
+            endforeach()
         endif()
-        add_subdirectory("${WEREAD_INKBOOK_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/inkbook" EXCLUDE_FROM_ALL)
+        if(NOT _wr_ikb_dir OR NOT EXISTS "${_wr_ikb_dir}/CMakeLists.txt")
+            message(FATAL_ERROR
+                "WR_WITH_IKB is ON, but InkBook (inkbook::ikb) was not found "
+                "(WEREAD_INKBOOK_DIR='${WEREAD_INKBOOK_DIR}'). "
+                "Set -DWEREAD_INKBOOK_DIR=<path-to-inkbook> or pass -DWR_WITH_IKB=OFF.")
+        endif()
+        add_subdirectory("${_wr_ikb_dir}" "${CMAKE_CURRENT_BINARY_DIR}/inkbook" EXCLUDE_FROM_ALL)
     endif()
 endif()
 

@@ -81,10 +81,35 @@ wr_err_t wr_sync_save_record(wr_client_t *client, const char *book_id, int32_t v
                              const wr_sync_record_t *rec, bool write_wrp);
 
 /* Enqueue a local reading position update while preserving any frozen cloud baseline,
- * conflict flag, monotonic sequence, and accumulated reading_time from an unacknowledged
- * prior .wrq record, committing .wrq first and then .wrp. */
+ * conflict flag, monotonic sequence, and accumulated reading_time from a prior .wrq
+ * record (including non-pending baselines established via wr_sync_adopt_cloud or prior
+ * confirmed syncs), committing .wrq first and then .wrp. Never clears blocked=true. */
 wr_err_t wr_sync_queue_local(wr_client_t *client, const char *book_id, int32_t version,
                              const wr_sync_record_t *next, wr_sync_record_t *out_committed);
+
+/* Adopt a server-verified cloud progress (from GET /book/getProgress, NEVER from an
+ * unverified shelf hint) as the confirmed baseline in .wrq (known=true, pending=false,
+ * blocked=false). Rejects absent or invalid cloud progress (present=false,
+ * chapter_uid < 0, or chapter_offset < 0). Also updates .wrp when local_pos is valid. */
+wr_err_t wr_sync_adopt_cloud(wr_client_t *client, const char *book_id, int32_t version,
+                             const wr_position_t *local_pos,
+                             const wr_progress_t *verified_cloud,
+                             wr_sync_record_t *out_committed);
+
+/* Explicit conflict resolution ("Use cloud"): adopts observed_cloud as both the local
+ * position (.wrp + .wrq) and confirmed cloud baseline (known=true, pending=false,
+ * blocked=false). Rejects absent or invalid observed_cloud. */
+wr_err_t wr_sync_resolve_use_cloud(wr_client_t *client, const char *book_id, int32_t version,
+                                   const wr_position_t *cloud_local_pos,
+                                   const wr_progress_t *observed_cloud,
+                                   wr_sync_record_t *out_committed);
+
+/* Explicit conflict resolution ("Keep local"): preserves the existing local position,
+ * units, and reading_time in .wrq, updates the confirmed baseline to *observed_cloud
+ * (known=true), and authorizes the next wr_sync_once to push (pending=true, blocked=false). */
+wr_err_t wr_sync_resolve_keep_local(wr_client_t *client, const char *book_id, int32_t version,
+                                    const wr_progress_t *observed_cloud,
+                                    wr_sync_record_t *out_committed);
 
 /* Plain UTF-8 byte offset <-> UTF-16 code unit offset helpers (never split scalars) */
 bool wr_utf8_to_utf16_offset(const char *text, size_t text_len,
