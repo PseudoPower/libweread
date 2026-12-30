@@ -74,7 +74,12 @@ wr_err_t wr_shelf_sync_ids(wr_client_t *client,
                            int64_t *out_synckey,
                            int32_t *out_book_count);
 
-/* POST /shelf/syncbook (recommended batch size: 20..50 books on ESP32-S3) */
+/* POST /shelf/syncbook (recommended batch size: 20..50 books on ESP32-S3).
+ * WR_OK indicates only that the HTTP transport and JSON response parsing succeeded
+ * (for example, HTTP 200 with {"books":[]} or a partial/mismatched books array still
+ * returns WR_OK); it does NOT guarantee that every requested book_id was returned.
+ * Callers must verify completeness of the actual book_id set delivered via on_book
+ * against book_ids[0..book_id_count-1] before committing or replacing shelf snapshots. */
 wr_err_t wr_shelf_fetch_books(wr_client_t *client,
                               const char *const *book_ids,
                               size_t book_id_count,

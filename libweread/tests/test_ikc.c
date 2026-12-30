@@ -1857,6 +1857,596 @@ static void test_batch_crc_io_errors_and_atomic_replace(void) {
     ASSERT_EQ_INT(rm_rf(root), 0);
 }
 
+/* ============================================================================
+ * 10. Plan B Round-2 P1-2 (WR_WITH_IKB=ON): UTF-16 -> UTF-8 Offset Conversion,
+ *     Chinese (600 -> 1187), ASCII, Surrogate Pairs, Restart & Transient Retry
+ * ========================================================================== */
+
+static bool write_verbatim_standalone_ikc(const char *path, int32_t uid,
+                                          const char *text, size_t text_len) {
+    wr_ensure_parent_dir(path);
+    FILE *fp = fopen(path, "w+b");
+    if (!fp) return false;
+
+    test_file_io_t fctx = { .fp = fp, .size = 0ull };
+    ikb_io_t io = {
+        .read_at = test_fio_read_at, .write_at = test_fio_write_at,
+        .get_size = test_fio_get_size, .sync = test_fio_sync, .ctx = &fctx
+    };
+    ikb_alloc_t alloc = { test_malloc_cb, test_free_cb, NULL };
+
+    ikc_build_meta_t cm;
+    memset(&cm, 0, sizeof(cm));
+    cm.chapter_uid   = (uint32_t)uid;
+    cm.flags         = IKC_FLAG_TEXT_VERBATIM;
+    cm.text_codec    = IKB_CODEC_RAW;
+    cm.compute_utf16 = true;
+    cm.text          = text;
+    cm.text_size     = (uint32_t)text_len;
+
+    ikc_header_t chdr;
+    bool ok = (ikc_write(&io, &cm, NULL, NULL, &alloc, &chdr) == IKB_OK);
+    if (fclose(fp) != 0) ok = false;
+    return ok;
+}
+
+static wr_client_t *create_ikc_client(wr_hal_t *hal, const char *root) {
+    wr_client_t *c = wr_client_create(hal, NULL);
+    if (!c) return NULL;
+    wr_session_t sess = { .vid = "77001", .access_token = "tok" };
+    if (wr_client_set_session(c, &sess) != WR_OK ||
+        wr_client_set_cache_dir(c, root) != WR_OK) {
+        wr_client_destroy(c);
+        return NULL;
+    }
+    return c;
+}
+
+static void test_p1_2_ikb_utf16_conversion_restart_and_retry(void) {
+    char root[] = "/tmp/wr_ikc_p12_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    ikc_mock_t mock = { .network_off = true };
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = ikc_mock_http,
+        .now_ms = ikc_mock_now_ms, .random_bytes = ikc_mock_random
+    };
+    wr_client_t *c = create_ikc_client(&hal, root);
+    ASSERT_TRUE(c != NULL);
+
+    /* (a) Chinese + ASCII sample where UTF-16 offset 600 == exact UTF-8 byte offset 1187:
+     * 293 x "汉" (3 B, 1 u16) + 1 x "·" (U+00B7: 2 B, 1 u16) + 306 x 'a' (1 B, 1 u16)
+     * => 293 + 1 + 306 = 600 UTF-16 code units; 879 + 2 + 306 = 1187 UTF-8 bytes! */
+    wr_buf_t zh_buf;
+    wr_buf_init(&zh_buf, NULL, 4096);
+    for (int i = 0; i < 293; ++i) ASSERT_TRUE(wr_buf_append(&zh_buf, "\xE6\xB1\x89", 3u));
+    ASSERT_TRUE(wr_buf_append(&zh_buf, "\xC2\xB7", 2u));
+    for (int i = 0; i < 306; ++i) ASSERT_TRUE(wr_buf_append(&zh_buf, "a", 1u));
+    ASSERT_EQ_INT((int)zh_buf.len, 1187);
+    /* Append tail content after offset 600 so offset 600 is mid-chapter */
+    for (int i = 0; i < 80; ++i) ASSERT_TRUE(wr_buf_append(&zh_buf, "\xE5\xAD\x97", 3u));
+
+    wr_book_t zh_book = {
+        .book_id = "B_ZH1187", .title = "中文对照样本", .version = 1, .format = WR_FORMAT_EPUB
+    };
+    wr_progress_t cloud_600 = {
+        .present = true, .chapter_uid = 102, .chapter_idx = 2,
+        .chapter_offset = 600, .percent = 30, .updated = 1735600000LL
+    };
+
+    /* 1. Adopt cloud 600 before chapter 102 is unpacked */
+    wr_sync_record_t rec = {0};
+    ASSERT_EQ_INT(wr_sync_adopt_cloud(c, zh_book.book_id, zh_book.version, NULL, &cloud_600, &rec),
+                  WR_OK);
+    ASSERT_TRUE(wr_sync_record_has_pending_cloud_target(&rec));
+    ASSERT_TRUE(!wr_sync_record_has_local_position(&rec));
+
+    /* 2. Restart client: conversion fails while chapter 102 is still missing; pending target stays */
+    wr_client_destroy(c);
+    c = create_ikc_client(&hal, root);
+    ASSERT_TRUE(c != NULL);
+
+    wr_position_t pos = {0};
+    ASSERT_EQ_INT(wr_sync_load_position(c, zh_book.book_id, zh_book.version, &pos), WR_ERR_STORAGE);
+    ASSERT_EQ_INT(wr_sync_load_record(c, zh_book.book_id, zh_book.version, &rec), WR_OK);
+    ASSERT_TRUE(wr_sync_record_has_pending_cloud_target(&rec));
+
+    uint32_t u8_off = 0u;
+    ASSERT_EQ_INT(wr_ikb_chapter_utf16_to_utf8(c, &zh_book, 102, rec.base.chapter_offset, &u8_off),
+                  WR_ERR_STORAGE);
+
+    /* 3. Unpack chapter 102 to standalone .ikc, then simulate transient save failure (.wrq.tmp dir) */
+    char ikc_p[WR_PATH_CAP], wrq_p[WR_PATH_CAP], wrq_tmp[WR_PATH_CAP + 8];
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &zh_book, 102, ikc_p, sizeof(ikc_p)), WR_OK);
+    ASSERT_TRUE(write_verbatim_standalone_ikc(ikc_p, 102, (const char *)zh_buf.data, zh_buf.len));
+
+    ASSERT_EQ_INT(wr_ikb_chapter_utf16_to_utf8(c, &zh_book, 102, 600, &u8_off), WR_OK);
+    ASSERT_EQ_INT(u8_off, 1187);
+    int32_t u16_back = -1;
+    ASSERT_EQ_INT(wr_ikb_chapter_utf8_to_utf16(c, &zh_book, 102, u8_off, &u16_back), WR_OK);
+    ASSERT_EQ_INT(u16_back, 600);
+
+    wr_position_t pos_1187 = {
+        .uid = 102, .offset = u8_off,
+        .chapter = 2, .chapters = 10, .page = 1, .pages = 10,
+        .sequence = 0, .updated = 1735600000LL
+    };
+    ASSERT_EQ_INT(wr_store_progress_path(c, zh_book.book_id, zh_book.version, "wrq",
+                                         wrq_p, sizeof(wrq_p)), WR_OK);
+    snprintf(wrq_tmp, sizeof(wrq_tmp), "%s.tmp", wrq_p);
+    ASSERT_EQ_INT(mkdir(wrq_tmp, 0755), 0); /* causes fopen(.wrq.tmp, "wb") -> EISDIR */
+    ASSERT_EQ_INT(wr_sync_adopt_cloud(c, zh_book.book_id, zh_book.version, &pos_1187, &cloud_600, &rec),
+                  WR_ERR_STORAGE);
+    ASSERT_EQ_INT(rmdir(wrq_tmp), 0);
+
+    /* Pending WRQ2 survived the transient save failure, so retry succeeds! */
+    ASSERT_EQ_INT(wr_sync_load_record(c, zh_book.book_id, zh_book.version, &rec), WR_OK);
+    ASSERT_TRUE(wr_sync_record_has_pending_cloud_target(&rec));
+    ASSERT_EQ_INT(wr_sync_adopt_cloud(c, zh_book.book_id, zh_book.version, &pos_1187, &cloud_600, &rec),
+                  WR_OK);
+
+    /* 4. Restart again: restored position is exact byte 1187, base=600, known=true, pending/blocked=false */
+    wr_client_destroy(c);
+    c = create_ikc_client(&hal, root);
+    ASSERT_TRUE(c != NULL);
+
+    ASSERT_EQ_INT(wr_sync_load_position(c, zh_book.book_id, zh_book.version, &pos), WR_OK);
+    ASSERT_EQ_INT(pos.uid, 102);
+    ASSERT_EQ_INT(pos.offset, 1187);
+    ASSERT_EQ_INT(wr_sync_load_record(c, zh_book.book_id, zh_book.version, &rec), WR_OK);
+    ASSERT_TRUE(wr_sync_record_has_local_position(&rec));
+    ASSERT_TRUE(!wr_sync_record_has_pending_cloud_target(&rec));
+    ASSERT_TRUE(rec.known && !rec.pending && !rec.blocked);
+    ASSERT_EQ_INT(rec.base.chapter_offset, 600);
+    ASSERT_EQ_INT(rec.units, 600);
+    ASSERT_EQ_INT(rec.local.offset, 1187);
+    wr_buf_free(&zh_buf);
+
+    /* (b) Pure ASCII sample: UTF-16 600 -> UTF-8 600, distinct before & after conversion */
+    wr_book_t asc_book = {
+        .book_id = "B_ASC600", .title = "ASCII", .version = 1, .format = WR_FORMAT_EPUB
+    };
+    char asc_text[800];
+    memset(asc_text, 'X', sizeof(asc_text));
+    ASSERT_EQ_INT(wr_sync_adopt_cloud(c, asc_book.book_id, asc_book.version, NULL, &cloud_600, &rec),
+                  WR_OK);
+    ASSERT_TRUE(wr_sync_record_has_pending_cloud_target(&rec));
+    ASSERT_EQ_INT(wr_sync_load_position(c, asc_book.book_id, asc_book.version, &pos), WR_ERR_STORAGE);
+
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &asc_book, 102, ikc_p, sizeof(ikc_p)), WR_OK);
+    ASSERT_TRUE(write_verbatim_standalone_ikc(ikc_p, 102, asc_text, sizeof(asc_text)));
+    ASSERT_EQ_INT(wr_ikb_chapter_utf16_to_utf8(c, &asc_book, 102, 600, &u8_off), WR_OK);
+    ASSERT_EQ_INT(u8_off, 600);
+    ASSERT_EQ_INT(wr_ikb_chapter_utf8_to_utf16(c, &asc_book, 102, 600, &u16_back), WR_OK);
+    ASSERT_EQ_INT(u16_back, 600);
+
+    wr_position_t pos_asc = {
+        .uid = 102, .offset = u8_off,
+        .chapter = 2, .chapters = 10, .page = 1, .pages = 10,
+        .sequence = 0, .updated = 1735600000LL
+    };
+    ASSERT_EQ_INT(wr_sync_adopt_cloud(c, asc_book.book_id, asc_book.version, &pos_asc, &cloud_600, &rec),
+                  WR_OK);
+    wr_client_destroy(c);
+    c = create_ikc_client(&hal, root);
+    ASSERT_TRUE(c != NULL);
+    ASSERT_EQ_INT(wr_sync_load_position(c, asc_book.book_id, asc_book.version, &pos), WR_OK);
+    ASSERT_EQ_INT(pos.offset, 600);
+    ASSERT_EQ_INT(wr_sync_load_record(c, asc_book.book_id, asc_book.version, &rec), WR_OK);
+    ASSERT_TRUE(wr_sync_record_has_local_position(&rec));
+    ASSERT_TRUE(!wr_sync_record_has_pending_cloud_target(&rec));
+
+    /* (c) Surrogate-pair sample (astral U+1F4DA "📚": 4 UTF-8 bytes, 2 UTF-16 code units):
+     * 100 x "📚" (400 B, 200 u16) + 200 x "汉" (600 B, 200 u16) + 200 x 'b' (200 B, 200 u16)
+     * => UTF-16 600 maps to exact UTF-8 byte 1200; and UTF-16 199 (mid-surrogate of 100th 📚)
+     * snaps safely to scalar start byte 396 (UTF-16 198) without splitting UTF-8! */
+    wr_book_t sur_book = {
+        .book_id = "B_SURR", .title = "代理对样本", .version = 1, .format = WR_FORMAT_EPUB
+    };
+    wr_buf_t sur_buf;
+    wr_buf_init(&sur_buf, NULL, 2048);
+    for (int i = 0; i < 100; ++i) ASSERT_TRUE(wr_buf_append(&sur_buf, "\xF0\x9F\x93\x9A", 4u));
+    for (int i = 0; i < 200; ++i) ASSERT_TRUE(wr_buf_append(&sur_buf, "\xE6\xB1\x89", 3u));
+    for (int i = 0; i < 200; ++i) ASSERT_TRUE(wr_buf_append(&sur_buf, "b", 1u));
+    ASSERT_EQ_INT((int)sur_buf.len, 1200);
+    ASSERT_TRUE(wr_buf_append(&sur_buf, "\xF0\x9F\x93\x9A""tail", 8u));
+
+    /* Cover explicit resolve_use_cloud(NULL) -> restart -> convert -> commit -> restart */
+    wr_sync_record_t pending_local = {
+        .local = {
+            .uid = 101, .offset = 50, .chapter = 1, .chapters = 10,
+            .page = 1, .pages = 5, .sequence = 1, .updated = 1735590000LL
+        },
+        .units = 25, .chapter_idx = 1, .chapter_progress = 10,
+        .book_progress = 5, .reading_time = 20,
+        .pending = true, .blocked = true, .known = true,
+        .base = { .present = true, .chapter_uid = 101, .chapter_idx = 1, .chapter_offset = 10 }
+    };
+    ASSERT_EQ_INT(wr_sync_save_record(c, sur_book.book_id, sur_book.version, &pending_local, true), WR_OK);
+    ASSERT_EQ_INT(wr_sync_resolve_use_cloud(c, sur_book.book_id, sur_book.version, NULL, &cloud_600, &rec),
+                  WR_OK);
+    ASSERT_TRUE(wr_sync_record_has_pending_cloud_target(&rec));
+
+    wr_client_destroy(c);
+    c = create_ikc_client(&hal, root);
+    ASSERT_TRUE(c != NULL);
+
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &sur_book, 102, ikc_p, sizeof(ikc_p)), WR_OK);
+    ASSERT_TRUE(write_verbatim_standalone_ikc(ikc_p, 102, (const char *)sur_buf.data, sur_buf.len));
+
+    /* Mid-surrogate offset 199 snaps to scalar start 396 (UTF-16 198) */
+    uint32_t snap_u8 = 0u;
+    ASSERT_EQ_INT(wr_ikb_chapter_utf16_to_utf8(c, &sur_book, 102, 199, &snap_u8), WR_OK);
+    ASSERT_EQ_INT(snap_u8, 396);
+    ASSERT_EQ_INT(wr_ikb_chapter_utf8_to_utf16(c, &sur_book, 102, snap_u8, &u16_back), WR_OK);
+    ASSERT_EQ_INT(u16_back, 198);
+
+    /* Exact target UTF-16 600 -> UTF-8 1200 */
+    ASSERT_EQ_INT(wr_ikb_chapter_utf16_to_utf8(c, &sur_book, 102, 600, &u8_off), WR_OK);
+    ASSERT_EQ_INT(u8_off, 1200);
+    ASSERT_EQ_INT(wr_ikb_chapter_utf8_to_utf16(c, &sur_book, 102, u8_off, &u16_back), WR_OK);
+    ASSERT_EQ_INT(u16_back, 600);
+
+    wr_position_t pos_sur = {
+        .uid = 102, .offset = u8_off,
+        .chapter = 2, .chapters = 10, .page = 1, .pages = 10,
+        .sequence = 0, .updated = 1735600000LL
+    };
+    ASSERT_EQ_INT(wr_sync_resolve_use_cloud(c, sur_book.book_id, sur_book.version, &pos_sur, &cloud_600, &rec),
+                  WR_OK);
+    wr_client_destroy(c);
+    c = create_ikc_client(&hal, root);
+    ASSERT_TRUE(c != NULL);
+    ASSERT_EQ_INT(wr_sync_load_position(c, sur_book.book_id, sur_book.version, &pos), WR_OK);
+    ASSERT_EQ_INT(pos.uid, 102);
+    ASSERT_EQ_INT(pos.offset, 1200);
+    ASSERT_EQ_INT(wr_sync_load_record(c, sur_book.book_id, sur_book.version, &rec), WR_OK);
+    ASSERT_TRUE(wr_sync_record_has_local_position(&rec));
+    ASSERT_TRUE(!wr_sync_record_has_pending_cloud_target(&rec));
+    ASSERT_TRUE(rec.known && !rec.pending && !rec.blocked);
+    ASSERT_EQ_INT(rec.base.chapter_offset, 600);
+    wr_buf_free(&sur_buf);
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
+/* ============================================================================
+ * 11. Plan B Round-2 P2-1: Corrupt book.ikb vs Standalone .ikc Isolation (_ex)
+ * ========================================================================== */
+
+static void test_p2_1_batch_ex_corrupt_ikb_standalone_isolation(void) {
+    char root[] = "/tmp/wr_ikc_p21_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    ikc_mock_t mock = {0};
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = ikc_mock_http,
+        .now_ms = ikc_mock_now_ms, .random_bytes = ikc_mock_random
+    };
+    wr_client_t *c = create_ikc_client(&hal, root);
+    ASSERT_TRUE(c != NULL);
+
+    wr_book_t book = {
+        .book_id = "B_CLEAR", .title = "P2-1隔离书", .version = 7, .format = WR_FORMAT_EPUB
+    };
+
+    /* 7-chapter mixed fixture:
+     * 101: normal standalone .ikc (ready, all images present)
+     * 102: absent locally (missing placeholder in book.ikb)
+     * 103: standalone .ikc with IKC_FLAG_HAS_MISSING_IMAGES
+     * 104: ONLY in book.ikb (plus extra filler UIDs so index spans >= 2 chunks for mid-scan IO)
+     * 105: raw .wrz only
+     * 106: legacy .wrc only
+     * 107: corrupt standalone .ikc */
+    const int32_t query_uids[7] = { 101, 102, 103, 104, 105, 106, 107 };
+
+    /* Build an intact 16-entry book.ikb (2 full 256 B index chunks):
+     * entry 3 = UID 104 (present in chunk 0 so mid-scan IO error on chunk 1 AND CRC error at
+     * chunk 1 both happen AFTER UID 104 has already been tentatively matched!). */
+    int32_t ikb_uids[16];
+    bool    ikb_present[16];
+    for (int i = 0; i < 7; ++i) {
+        ikb_uids[i]    = query_uids[i];
+        ikb_present[i] = (query_uids[i] == 104);
+    }
+    for (int i = 7; i < 16; ++i) {
+        ikb_uids[i]    = 200 + i;
+        ikb_present[i] = true;
+    }
+
+    char ikb_p[WR_PATH_CAP], ikb_good[WR_PATH_CAP + 12];
+    ASSERT_EQ_INT(wr_ikb_book_path(c, &book, ikb_p, sizeof(ikb_p)), WR_OK);
+    snprintf(ikb_good, sizeof(ikb_good), "%s.good", ikb_p);
+    ASSERT_TRUE(build_synthetic_ikb_file(ikb_good, ikb_uids, ikb_present, 16u, "GoodIkb"));
+
+    /* 101: normal standalone .ikc */
+    wr_chapter_t ch101 = {
+        .chapter_uid = 101, .chapter_idx = 1, .level = 1, .title = "101",
+        .tar = "https://res.weread.qq.com/wrco/ch_imgs.tar"
+    };
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &book, &ch101), WR_OK);
+    ASSERT_EQ_INT(wr_raw_chapter_unpack_to_ikc(c, &book, 101), WR_OK);
+
+    /* 103: standalone .ikc with missing TAR image (clear image cache entry first so TAR fails) */
+    char img_dir[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_store_account_dir(c, img_dir, sizeof(img_dir)), WR_OK);
+    /* Remove cached tar_fig.jpg by deleting account cache/img so 103 misses tar image */
+    char cache_img[WR_PATH_CAP + 16];
+    snprintf(cache_img, sizeof(cache_img), "%s/cache/img", img_dir);
+    ASSERT_EQ_INT(rm_rf(cache_img), 0);
+    mock.block_tar_dl = true;
+    wr_chapter_t ch103 = {
+        .chapter_uid = 103, .chapter_idx = 3, .level = 1, .title = "103",
+        .tar = "https://res.weread.qq.com/wrco/ch_imgs.tar"
+    };
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &book, &ch103), WR_OK);
+    ASSERT_EQ_INT(wr_raw_chapter_unpack_to_ikc(c, &book, 103), WR_OK);
+    mock.block_tar_dl = false;
+
+    /* 105: raw .wrz only */
+    wr_chapter_t ch105 = {
+        .chapter_uid = 105, .chapter_idx = 5, .level = 1, .title = "105",
+        .tar = "https://res.weread.qq.com/wrco/ch_imgs.tar"
+    };
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &book, &ch105), WR_OK);
+
+    /* 106: legacy .wrc only */
+    wr_chapter_t ch106 = {
+        .chapter_uid = 106, .chapter_idx = 6, .level = 1, .title = "106",
+        .tar = "https://res.weread.qq.com/wrco/ch_imgs.tar"
+    };
+    ASSERT_EQ_INT(wr_offline_save(c, &book, &ch106), WR_OK);
+
+    /* 107: corrupt standalone .ikc */
+    char ikc107[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &book, 107, ikc107, sizeof(ikc107)), WR_OK);
+    write_stub_file(ikc107, "corrupt-107-standalone");
+
+    mock.network_off = true;
+    int fds_before = count_open_fds();
+
+    /* Mode 1: Corrupt book.ikb header -> WR_ERR_ARCHIVE */
+    write_stub_file(ikb_p, "BAD_IKB_HEADER_CORRUPT_BYTES_0123456789");
+    {
+        wr_ikc_chapter_status_t st_orig[7], st_ex[7];
+        wr_ikb_batch_stats_t stats_orig = {0}, stats_ex = {0};
+        wr_ikb_batch_report_t rep = {0};
+
+        /* Original transactional API still fails whole batch with zero partial publish */
+        ASSERT_EQ_INT(wr_ikb_resolve_chapters_batch(c, &book, query_uids, 7u, st_orig, &stats_orig),
+                      WR_ERR_ARCHIVE);
+        ASSERT_EQ_INT(count_open_fds(), fds_before);
+        ASSERT_EQ_INT(stats_orig.book_ikb_opens, 1);
+        for (size_t i = 0u; i < 7u; ++i) {
+            ASSERT_EQ_INT(st_orig[i].source, WR_IKC_MISSING);
+            ASSERT_EQ_INT(st_orig[i].err, WR_ERR_ARCHIVE);
+            ASSERT_EQ_INT(st_orig[i].slice_size, 0);
+        }
+
+        /* Extended API preserves verified standalone 101/103/107 and reports book.ikb error */
+        ASSERT_EQ_INT(wr_ikb_resolve_chapters_batch_ex(c, &book, query_uids, 7u, NULL,
+                                                       st_ex, &stats_ex, &rep),
+                      WR_OK);
+        ASSERT_EQ_INT(count_open_fds(), fds_before);
+        ASSERT_EQ_INT(stats_ex.book_ikb_opens, 1); /* ZERO per-UID reopen! */
+        ASSERT_EQ_INT(rep.book_ikb_err, WR_ERR_ARCHIVE);
+        ASSERT_TRUE(rep.book_ikb_present);
+        ASSERT_TRUE(!rep.book_ikb_verified);
+        ASSERT_EQ_INT(rep.standalone_resolved, 3);
+
+        ASSERT_EQ_INT(st_ex[0].source, WR_IKC_SRC_IKC);
+        ASSERT_EQ_INT(st_ex[0].err, WR_OK);
+        ASSERT_TRUE((st_ex[0].ikc_flags & IKC_FLAG_HAS_MISSING_IMAGES) == 0u);
+        ASSERT_EQ_INT(st_ex[2].source, WR_IKC_SRC_IKC);
+        ASSERT_EQ_INT(st_ex[2].err, WR_OK);
+        ASSERT_TRUE((st_ex[2].ikc_flags & IKC_FLAG_HAS_MISSING_IMAGES) != 0u);
+        ASSERT_EQ_INT(st_ex[6].source, WR_IKC_MISSING);
+        ASSERT_EQ_INT(st_ex[6].err, WR_ERR_ARCHIVE);
+
+        /* 104 (book.ikb-only) and 102/105/106 must NOT be ready or missing-with-WR_OK */
+        const size_t ikb_affected[4] = { 1u, 3u, 4u, 5u };
+        for (size_t k = 0u; k < 4u; ++k) {
+            size_t idx = ikb_affected[k];
+            ASSERT_EQ_INT(st_ex[idx].source, WR_IKC_MISSING);
+            ASSERT_EQ_INT(st_ex[idx].err, WR_ERR_ARCHIVE);
+            ASSERT_EQ_INT(st_ex[idx].slice_size, 0);
+            ASSERT_EQ_INT(st_ex[idx].ikc_flags, 0);
+            ASSERT_EQ_INT(st_ex[idx].text_raw_size, 0);
+            ASSERT_EQ_INT(st_ex[idx].image_count, 0);
+        }
+
+        /* 101 actually opens & reads cleanly, and every UID matches single-chapter resolver */
+        wr_ikb_stdio_chapter_t sch;
+        ASSERT_EQ_INT(wr_ikb_open_stdio_chapter(c, &book, 101, NULL, &sch), WR_OK);
+        ASSERT_EQ_INT(sch.source, WR_IKC_SRC_IKC);
+        wr_ikb_close_stdio_chapter(&sch);
+
+        for (size_t i = 0u; i < 7u; ++i) {
+            wr_ikc_resolved_t single;
+            wr_err_t src = wr_ikb_resolve_chapter(c, &book, query_uids[i], &single);
+            ASSERT_EQ_INT(st_ex[i].err, src);
+            if (src == WR_OK) ASSERT_EQ_INT(st_ex[i].source, single.source);
+        }
+    }
+
+    /* Mode 2: Corrupt book.ikb index CRC at chunk 1 (AFTER UID 104 was visited in chunk 0!) */
+    ASSERT_TRUE(copy_file_exact(ikb_good, ikb_p));
+    {
+        struct stat st;
+        ASSERT_EQ_INT(stat(ikb_p, &st), 0);
+        FILE *fp = fopen(ikb_p, "r+b");
+        ASSERT_TRUE(fp != NULL);
+        test_file_io_t fctx = { .fp = fp, .size = (uint64_t)st.st_size };
+        ikb_io_t raw_io = { .read_at = test_fio_read_at, .get_size = test_fio_get_size, .ctx = &fctx };
+        ikb_reader_t tmp_rdr;
+        ASSERT_EQ_INT(ikb_open(&tmp_rdr, &raw_io, NULL), IKB_OK);
+        long flip_off = (long)(tmp_rdr.hdr.index_offset + (uint64_t)tmp_rdr.hdr.index_size - 20u);
+        ASSERT_EQ_INT(fseek(fp, flip_off, SEEK_SET), 0);
+        int ch = fgetc(fp);
+        ASSERT_TRUE(ch != EOF);
+        ASSERT_EQ_INT(fseek(fp, flip_off, SEEK_SET), 0);
+        ASSERT_TRUE(fputc(ch ^ 0x01, fp) != EOF);
+        fclose(fp);
+    }
+    {
+        wr_ikc_chapter_status_t st_orig[7], st_ex[7];
+        wr_ikb_batch_stats_t stats_orig = {0}, stats_ex = {0};
+        wr_ikb_batch_report_t rep = {0};
+
+        ASSERT_EQ_INT(wr_ikb_resolve_chapters_batch(c, &book, query_uids, 7u, st_orig, &stats_orig),
+                      WR_ERR_ARCHIVE);
+        ASSERT_EQ_INT(count_open_fds(), fds_before);
+        ASSERT_EQ_INT(st_orig[0].source, WR_IKC_MISSING);
+        ASSERT_EQ_INT(st_orig[3].source, WR_IKC_MISSING);
+
+        ASSERT_EQ_INT(wr_ikb_resolve_chapters_batch_ex(c, &book, query_uids, 7u, NULL,
+                                                       st_ex, &stats_ex, &rep),
+                      WR_OK);
+        ASSERT_EQ_INT(count_open_fds(), fds_before);
+        ASSERT_EQ_INT(stats_ex.book_ikb_opens, 1);
+        ASSERT_EQ_INT(stats_ex.book_ikb_index_scans, 1);
+        ASSERT_EQ_INT(rep.book_ikb_err, WR_ERR_ARCHIVE);
+        ASSERT_TRUE(rep.book_ikb_present && !rep.book_ikb_verified);
+        ASSERT_EQ_INT(rep.standalone_resolved, 3);
+
+        ASSERT_EQ_INT(st_ex[0].source, WR_IKC_SRC_IKC);
+        ASSERT_EQ_INT(st_ex[0].err, WR_OK);
+        ASSERT_EQ_INT(st_ex[2].source, WR_IKC_SRC_IKC);
+        ASSERT_EQ_INT(st_ex[2].err, WR_OK);
+        ASSERT_TRUE((st_ex[2].ikc_flags & IKC_FLAG_HAS_MISSING_IMAGES) != 0u);
+        /* Tentative slice for 104 MUST be discarded completely! */
+        ASSERT_EQ_INT(st_ex[3].source, WR_IKC_MISSING);
+        ASSERT_EQ_INT(st_ex[3].err, WR_ERR_ARCHIVE);
+        ASSERT_EQ_INT(st_ex[3].slice_size, 0);
+        ASSERT_EQ_INT(st_ex[3].text_raw_size, 0);
+        ASSERT_EQ_INT(st_ex[3].ikc_flags, 0);
+    }
+
+    /* Mode 3: Mid-scan I/O error on chunk 1 (read #3) AFTER UID 104 visited in chunk 0 (read #2) */
+    {
+        struct stat st;
+        ASSERT_EQ_INT(stat(ikb_good, &st), 0);
+        FILE *fp = fopen(ikb_good, "rb");
+        ASSERT_TRUE(fp != NULL);
+        test_file_io_t fctx = { .fp = fp, .size = (uint64_t)st.st_size };
+        ikb_io_t raw_io = { .read_at = test_fio_read_at, .get_size = test_fio_get_size, .ctx = &fctx };
+        ikb_reader_t tmp_rdr;
+        ASSERT_EQ_INT(ikb_open(&tmp_rdr, &raw_io, NULL), IKB_OK);
+
+        spy_ikb_io_t spy1 = {
+            .inner = &raw_io,
+            .index_offset = tmp_rdr.hdr.index_offset,
+            .index_end = tmp_rdr.hdr.index_offset + (uint64_t)tmp_rdr.hdr.index_size,
+            .fail_on_read_num = 3u,
+            .fail_err = IKB_ERR_IO
+        };
+        ikb_io_t spy_io1 = { .read_at = spy_read_at, .get_size = spy_get_size, .ctx = &spy1 };
+        wr_ikc_chapter_status_t st_orig[7], st_ex[7];
+        wr_ikb_batch_stats_t stats_orig = {0}, stats_ex = {0};
+        wr_ikb_batch_report_t rep = {0};
+
+        ASSERT_EQ_INT(wr_ikb_resolve_chapters_batch_io(c, &book, query_uids, 7u, &spy_io1,
+                                                       st_orig, &stats_orig),
+                      WR_ERR_STORAGE);
+        ASSERT_EQ_INT(st_orig[0].source, WR_IKC_MISSING);
+        ASSERT_EQ_INT(st_orig[0].err, WR_ERR_STORAGE);
+        ASSERT_EQ_INT(st_orig[3].source, WR_IKC_MISSING);
+        ASSERT_EQ_INT(st_orig[3].err, WR_ERR_STORAGE);
+
+        spy_ikb_io_t spy2 = {
+            .inner = &raw_io,
+            .index_offset = tmp_rdr.hdr.index_offset,
+            .index_end = tmp_rdr.hdr.index_offset + (uint64_t)tmp_rdr.hdr.index_size,
+            .fail_on_read_num = 3u,
+            .fail_err = IKB_ERR_IO
+        };
+        ikb_io_t spy_io2 = { .read_at = spy_read_at, .get_size = spy_get_size, .ctx = &spy2 };
+        ASSERT_EQ_INT(wr_ikb_resolve_chapters_batch_ex(c, &book, query_uids, 7u, &spy_io2,
+                                                       st_ex, &stats_ex, &rep),
+                      WR_OK);
+        fclose(fp);
+
+        ASSERT_EQ_INT(stats_ex.book_ikb_opens, 1);
+        ASSERT_EQ_INT(rep.book_ikb_err, WR_ERR_STORAGE);
+        ASSERT_TRUE(rep.book_ikb_present && !rep.book_ikb_verified);
+        ASSERT_EQ_INT(rep.standalone_resolved, 3);
+        ASSERT_EQ_INT(st_ex[0].source, WR_IKC_SRC_IKC);
+        ASSERT_EQ_INT(st_ex[0].err, WR_OK);
+        ASSERT_EQ_INT(st_ex[2].source, WR_IKC_SRC_IKC);
+        ASSERT_EQ_INT(st_ex[2].err, WR_OK);
+        ASSERT_EQ_INT(st_ex[3].source, WR_IKC_MISSING);
+        ASSERT_EQ_INT(st_ex[3].err, WR_ERR_STORAGE);
+        ASSERT_EQ_INT(st_ex[3].slice_size, 0);
+        ASSERT_EQ_INT(st_ex[6].err, WR_ERR_ARCHIVE);
+    }
+
+    /* Mode 4: Atomic replace with intact book.ikb restores 104 + pending .wrz/.wrc/missing */
+    ASSERT_EQ_INT(rename(ikb_good, ikb_p), 0);
+    {
+        wr_ikc_chapter_status_t st_ex[7];
+        wr_ikb_batch_stats_t stats_ex = {0};
+        wr_ikb_batch_report_t rep = {0};
+
+        ASSERT_EQ_INT(wr_ikb_resolve_chapters_batch_ex(c, &book, query_uids, 7u, NULL,
+                                                       st_ex, &stats_ex, &rep),
+                      WR_OK);
+        ASSERT_EQ_INT(count_open_fds(), fds_before);
+        ASSERT_EQ_INT(stats_ex.book_ikb_opens, 1);
+        ASSERT_EQ_INT(stats_ex.book_ikb_index_scans, 1);
+        ASSERT_EQ_INT(rep.book_ikb_err, WR_OK);
+        ASSERT_TRUE(rep.book_ikb_present && rep.book_ikb_verified);
+        ASSERT_EQ_INT(rep.standalone_resolved, 3);
+
+        ASSERT_EQ_INT(st_ex[0].source, WR_IKC_SRC_IKC);
+        ASSERT_EQ_INT(st_ex[0].err, WR_OK);
+        ASSERT_EQ_INT(st_ex[1].source, WR_IKC_MISSING);
+        ASSERT_EQ_INT(st_ex[1].err, WR_OK);
+        ASSERT_EQ_INT(st_ex[2].source, WR_IKC_SRC_IKC);
+        ASSERT_EQ_INT(st_ex[2].err, WR_OK);
+        ASSERT_TRUE((st_ex[2].ikc_flags & IKC_FLAG_HAS_MISSING_IMAGES) != 0u);
+        ASSERT_EQ_INT(st_ex[3].source, WR_IKC_SRC_BOOK_IKB);
+        ASSERT_EQ_INT(st_ex[3].err, WR_OK);
+        ASSERT_TRUE(st_ex[3].slice_size >= IKC_HEADER_SIZE);
+        ASSERT_EQ_INT(st_ex[4].source, WR_IKC_PENDING_WRZ);
+        ASSERT_EQ_INT(st_ex[4].err, WR_OK);
+        ASSERT_EQ_INT(st_ex[5].source, WR_IKC_PENDING_WRC);
+        ASSERT_EQ_INT(st_ex[5].err, WR_OK);
+        ASSERT_EQ_INT(st_ex[6].source, WR_IKC_MISSING);
+        ASSERT_EQ_INT(st_ex[6].err, WR_ERR_ARCHIVE);
+    }
+
+    /* Also confirm 1,000-chapter scan via _ex still takes 1 open, 1 scan, 125 index reads */
+    {
+        wr_book_t big = { .book_id = "B_BIG1000_EX", .title = "千章EX", .version = 1, .format = WR_FORMAT_EPUB };
+        const size_t N = 1000u;
+        int32_t *uids = (int32_t *)malloc(N * sizeof(int32_t));
+        wr_ikc_chapter_status_t *st = (wr_ikc_chapter_status_t *)malloc(N * sizeof(*st));
+        ASSERT_TRUE(uids != NULL && st != NULL);
+        for (size_t i = 0u; i < N; ++i) uids[i] = (int32_t)(i + 1u);
+        char big_p[WR_PATH_CAP];
+        ASSERT_EQ_INT(wr_ikb_book_path(c, &big, big_p, sizeof(big_p)), WR_OK);
+        ASSERT_TRUE(build_synthetic_ikb_file(big_p, uids, NULL, N, "Ex1000"));
+
+        wr_ikb_batch_stats_t bstats = {0};
+        wr_ikb_batch_report_t brep = {0};
+        ASSERT_EQ_INT(wr_ikb_resolve_chapters_batch_ex(c, &big, uids, N, NULL, st, &bstats, &brep),
+                      WR_OK);
+        ASSERT_EQ_INT(bstats.book_ikb_opens, 1);
+        ASSERT_EQ_INT(bstats.book_ikb_index_scans, 1);
+        ASSERT_EQ_INT(bstats.book_ikb_header_reads, 1);
+        ASSERT_EQ_INT(bstats.book_ikb_index_reads, 125);
+        ASSERT_EQ_INT(brep.book_ikb_err, WR_OK);
+        ASSERT_TRUE(brep.book_ikb_present && brep.book_ikb_verified);
+        ASSERT_EQ_INT(brep.standalone_resolved, 0);
+        free(st);
+        free(uids);
+    }
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
 int main(void) {
     RUN_TEST(test_store_ikc_ikb_inventory_and_cleanup);
     RUN_TEST(test_wrz_unpack_mapping_and_utf16_equivalence);
@@ -1870,6 +2460,8 @@ int main(void) {
     RUN_TEST(test_batch_1000_chapters_single_pass);
     RUN_TEST(test_batch_mixed_sources_unordered_parity);
     RUN_TEST(test_batch_crc_io_errors_and_atomic_replace);
+    RUN_TEST(test_p1_2_ikb_utf16_conversion_restart_and_retry);
+    RUN_TEST(test_p2_1_batch_ex_corrupt_ikb_standalone_isolation);
 
     printf("\nSummary: %d/%d ikc/ikb tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? 0 : 1;

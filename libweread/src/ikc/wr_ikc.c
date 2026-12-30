@@ -1828,7 +1828,7 @@ static void on_batch_index_entry(uint32_t index, const ikb_chapter_entry_t *entr
             st->slice_size    = entry->size;
             st->text_raw_size = entry->text_raw_size;
             st->image_count   = entry->image_count;
-            sc->resolved[out_idx] = 1u;
+            sc->resolved[out_idx] = 2u; /* tentative until full book.ikb index verification passes */
             (*sc->unresolved_count)--;
         }
         pos++;
@@ -1861,12 +1861,15 @@ static void reset_batch_output_on_error(wr_ikc_chapter_status_t *out_status,
     }
 }
 
-wr_err_t wr_ikb_resolve_chapters_batch_io(wr_client_t *client, const wr_book_t *book,
-                                          const int32_t *uids, size_t count,
-                                          const ikb_io_t *book_ikb_io_override,
-                                          wr_ikc_chapter_status_t *out_status,
-                                          wr_ikb_batch_stats_t *out_stats) {
+static wr_err_t resolve_chapters_batch_impl(wr_client_t *client, const wr_book_t *book,
+                                            const int32_t *uids, size_t count,
+                                            const ikb_io_t *book_ikb_io_override,
+                                            bool preserve_standalone,
+                                            wr_ikc_chapter_status_t *out_status,
+                                            wr_ikb_batch_stats_t *out_stats,
+                                            wr_ikb_batch_report_t *out_report) {
     if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (out_report) memset(out_report, 0, sizeof(*out_report));
     if (!client || !book || !book->book_id[0]) return WR_ERR_INVALID_ARG;
     if (count > 0u && (!uids || !out_status)) return WR_ERR_INVALID_ARG;
     if (book_ikb_io_override &&
@@ -1921,6 +1924,7 @@ wr_err_t wr_ikb_resolve_chapters_batch_io(wr_client_t *client, const wr_book_t *
         wr_free(hal, resolved);
         wr_free(hal, prov);
         wr_free(hal, bw);
+        reset_batch_output_on_error(out_status, uids, count, WR_ERR_NOMEM);
         return WR_ERR_NOMEM;
     }
 
@@ -1936,6 +1940,9 @@ wr_err_t wr_ikb_resolve_chapters_batch_io(wr_client_t *client, const wr_book_t *
     heapsort_uid_map(sorted, count);
 
     size_t unresolved = count;
+    size_t standalone_resolved = 0u;
+    wr_ikb_batch_report_t report;
+    memset(&report, 0, sizeof(report));
     wr_err_t rc = WR_OK;
 
     /* 1. Standalone <uid>[t].ikc (highest priority, §2.2 step 1) */
@@ -1950,6 +1957,7 @@ wr_err_t wr_ikb_resolve_chapters_batch_io(wr_client_t *client, const wr_book_t *
                 prov[i].err = WR_ERR_STORAGE;
                 resolved[i] = 1u;
                 unresolved--;
+                standalone_resolved++;
                 continue;
             }
             wr_err_t orc = open_file_ro(bw->path, &bw->fio, &bw->io);
@@ -1957,6 +1965,7 @@ wr_err_t wr_ikb_resolve_chapters_batch_io(wr_client_t *client, const wr_book_t *
                 prov[i].err = orc;
                 resolved[i] = 1u;
                 unresolved--;
+                standalone_resolved++;
                 continue;
             }
             ikb_err_t ierr = ikc_open(&bw->cr, &bw->io, NULL);
@@ -1975,19 +1984,24 @@ wr_err_t wr_ikb_resolve_chapters_batch_io(wr_client_t *client, const wr_book_t *
             }
             resolved[i] = 1u;
             unresolved--;
+            standalone_resolved++;
         } else if (errno != ENOENT) {
             prov[i].err = WR_ERR_STORAGE;
             resolved[i] = 1u;
             unresolved--;
+            standalone_resolved++;
         }
     }
+    report.standalone_resolved = standalone_resolved;
 
     /* 2. Single-open, single-pass <vdir>/book.ikb index scan (§2.2 step 2) */
     if (unresolved > 0u) {
         const ikb_io_t *inner_io = NULL;
         bool opened_file = false;
+        wr_err_t ikb_err = WR_OK;
 
         if (book_ikb_io_override != NULL) {
+            report.book_ikb_present = true;
             inner_io = book_ikb_io_override;
             bw->stats.book_ikb_opens++;
         } else {
@@ -1995,22 +2009,24 @@ wr_err_t wr_ikb_resolve_chapters_batch_io(wr_client_t *client, const wr_book_t *
             if (rc != WR_OK) goto fail;
 
             if (stat(bw->path, &bw->st) == 0) {
+                report.book_ikb_present = true;
                 if (!S_ISREG(bw->st.st_mode)) {
-                    rc = WR_ERR_STORAGE;
-                    goto fail;
+                    ikb_err = WR_ERR_STORAGE;
+                } else {
+                    ikb_err = open_file_ro(bw->path, &bw->fio, &bw->io);
+                    if (ikb_err == WR_OK) {
+                        opened_file = true;
+                        inner_io    = &bw->io;
+                        bw->stats.book_ikb_opens++;
+                    }
                 }
-                rc = open_file_ro(bw->path, &bw->fio, &bw->io);
-                if (rc != WR_OK) goto fail;
-                opened_file = true;
-                inner_io    = &bw->io;
-                bw->stats.book_ikb_opens++;
             } else if (errno != ENOENT) {
-                rc = WR_ERR_STORAGE;
-                goto fail;
+                report.book_ikb_present = true;
+                ikb_err = WR_ERR_STORAGE;
             }
         }
 
-        if (inner_io != NULL) {
+        if (ikb_err == WR_OK && inner_io != NULL) {
             bw->count_ctx.inner        = inner_io;
             bw->count_ctx.stats        = &bw->stats;
             bw->count_ctx.index_offset = 0ull;
@@ -2042,11 +2058,37 @@ wr_err_t wr_ikb_resolve_chapters_batch_io(wr_client_t *client, const wr_book_t *
                 close_file_io(&bw->fio);
             }
 
-            /* Transactional guarantee: discard ALL provisional results on open/scan error. */
             if (ierr != IKB_OK) {
-                rc = map_ikb_err(ierr);
+                ikb_err = map_ikb_err(ierr);
+            } else {
+                report.book_ikb_verified = true;
+                for (size_t i = 0u; i < count; ++i) {
+                    if (resolved[i] == 2u) {
+                        resolved[i] = 1u;
+                    }
+                }
+            }
+        }
+
+        if (ikb_err != WR_OK) {
+            report.book_ikb_err      = ikb_err;
+            report.book_ikb_verified = false;
+            if (!preserve_standalone) {
+                /* Strict transactional mode: discard ALL provisional results on error. */
+                rc = ikb_err;
                 goto fail;
             }
+            /* Extended mode: discard ALL tentative book.ikb slices (resolved[i] == 2u)
+             * and report ikb_err for every entry not independently resolved in Step 1. */
+            for (size_t i = 0u; i < count; ++i) {
+                if (resolved[i] != 1u) {
+                    memset(&prov[i], 0, sizeof(prov[i]));
+                    prov[i].uid    = uids[i];
+                    prov[i].source = WR_IKC_MISSING;
+                    prov[i].err    = ikb_err;
+                }
+            }
+            unresolved = 0u;
         }
     }
 
@@ -2142,6 +2184,7 @@ wr_err_t wr_ikb_resolve_chapters_batch_io(wr_client_t *client, const wr_book_t *
     /* Publish verified batch atomically */
     memcpy(out_status, prov, count * sizeof(*out_status));
     if (out_stats) *out_stats = bw->stats;
+    if (out_report) *out_report = report;
 
     wr_free(hal, sorted);
     wr_free(hal, resolved);
@@ -2152,6 +2195,7 @@ wr_err_t wr_ikb_resolve_chapters_batch_io(wr_client_t *client, const wr_book_t *
 fail:
     reset_batch_output_on_error(out_status, uids, count, rc);
     if (out_stats) *out_stats = bw->stats;
+    if (out_report) *out_report = report;
     wr_free(hal, sorted);
     wr_free(hal, resolved);
     wr_free(hal, prov);
@@ -2159,12 +2203,34 @@ fail:
     return rc;
 }
 
+wr_err_t wr_ikb_resolve_chapters_batch_io(wr_client_t *client, const wr_book_t *book,
+                                          const int32_t *uids, size_t count,
+                                          const ikb_io_t *book_ikb_io_override,
+                                          wr_ikc_chapter_status_t *out_status,
+                                          wr_ikb_batch_stats_t *out_stats) {
+    return resolve_chapters_batch_impl(client, book, uids, count,
+                                       book_ikb_io_override, false,
+                                       out_status, out_stats, NULL);
+}
+
 wr_err_t wr_ikb_resolve_chapters_batch(wr_client_t *client, const wr_book_t *book,
                                        const int32_t *uids, size_t count,
                                        wr_ikc_chapter_status_t *out_status,
                                        wr_ikb_batch_stats_t *out_stats) {
-    return wr_ikb_resolve_chapters_batch_io(client, book, uids, count, NULL,
-                                            out_status, out_stats);
+    return resolve_chapters_batch_impl(client, book, uids, count,
+                                       NULL, false,
+                                       out_status, out_stats, NULL);
+}
+
+wr_err_t wr_ikb_resolve_chapters_batch_ex(wr_client_t *client, const wr_book_t *book,
+                                          const int32_t *uids, size_t count,
+                                          const ikb_io_t *book_ikb_io_override,
+                                          wr_ikc_chapter_status_t *out_status,
+                                          wr_ikb_batch_stats_t *out_stats,
+                                          wr_ikb_batch_report_t *out_report) {
+    return resolve_chapters_batch_impl(client, book, uids, count,
+                                       book_ikb_io_override, true,
+                                       out_status, out_stats, out_report);
 }
 
 wr_err_t wr_ikb_materialize_chapter(wr_client_t *client, const wr_book_t *book,

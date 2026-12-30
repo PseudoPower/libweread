@@ -352,6 +352,164 @@ static void test_wrq_wire_and_invariants(void) {
     bad = rec;
     bad.reading_time = 601;
     ASSERT_TRUE(!wr_sync_record_is_valid(&bad));
+
+    /* Invariant: non-pending cloud target cannot carry a non-NONE unit */
+    bad = rec;
+    bad.cloud_target_unit = WR_SYNC_UNIT_UTF16;
+    ASSERT_TRUE(!wr_sync_record_is_valid(&bad));
+
+    /* WRQ1 backward-read compatibility: raw 92 B WRQ1 resets WRQ2 extension fields */
+    ASSERT_TRUE(!got.local_unresolved);
+    ASSERT_TRUE(!got.cloud_target_pending);
+    ASSERT_EQ_INT(got.cloud_target_unit, WR_SYNC_UNIT_NONE);
+    ASSERT_TRUE(wr_sync_record_has_local_position(&got));
+    ASSERT_TRUE(!wr_sync_record_has_pending_cloud_target(&got));
+
+    /* Zero-initialized record has neither local position nor pending cloud target */
+    wr_sync_record_t zero_rec;
+    memset(&zero_rec, 0, sizeof(zero_rec));
+    ASSERT_TRUE(!wr_sync_record_is_valid(&zero_rec));
+    ASSERT_TRUE(!wr_sync_record_has_local_position(&zero_rec));
+    ASSERT_TRUE(!wr_sync_record_has_pending_cloud_target(&zero_rec));
+}
+
+/* ============================================================================
+ * 2b. WRQ2 96-Byte Wire Format, Invariants & Corruption Checks (P1-2)
+ * ========================================================================== */
+
+static void test_wrq2_wire_and_corruption(void) {
+    wr_sync_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.local.uid            = -1;
+    rec.local.offset         = 0u;
+    rec.local.sequence       = 3u;
+    rec.units                = 600;
+    rec.chapter_idx          = 2;
+    rec.chapter_progress     = 0;
+    rec.book_progress        = 25;
+    rec.reading_time         = 0;
+    rec.pending              = false;
+    rec.blocked              = false;
+    rec.known                = true;
+    rec.base.present         = true;
+    rec.base.chapter_uid     = 102;
+    rec.base.chapter_idx     = 2;
+    rec.base.chapter_offset  = 600;
+    rec.base.percent         = 25;
+    rec.base.updated         = 4900000555LL;
+    rec.local_unresolved     = true;
+    rec.cloud_target_pending = true;
+    rec.cloud_target_unit    = WR_SYNC_UNIT_UTF16;
+
+    ASSERT_TRUE(wr_sync_record_is_valid(&rec));
+    ASSERT_TRUE(!wr_sync_record_has_local_position(&rec));
+    ASSERT_TRUE(wr_sync_record_has_pending_cloud_target(&rec));
+
+    FILE *fp = tmpfile();
+    ASSERT_TRUE(fp != NULL);
+    ASSERT_EQ_INT(wr_sync_write_fp(fp, &rec), WR_OK);
+    ASSERT_EQ_INT(ftell(fp), 96L);
+
+    uint8_t raw[100];
+    ASSERT_EQ_INT(fseek(fp, 0, SEEK_SET), 0);
+    ASSERT_EQ_INT(fread(raw, 1, 96, fp), 96);
+    ASSERT_TRUE(memcmp(raw, "WRQ2", 4) == 0);
+
+    ASSERT_EQ_INT(fseek(fp, 0, SEEK_SET), 0);
+    wr_sync_record_t got;
+    memset(&got, 0, sizeof(got));
+    ASSERT_EQ_INT(wr_sync_read_fp(fp, &got), WR_OK);
+    ASSERT_EQ_INT(got.local.uid, -1);
+    ASSERT_EQ_INT(got.local.offset, 0);
+    ASSERT_EQ_INT(got.local.sequence, 3);
+    ASSERT_EQ_INT(got.units, 600);
+    ASSERT_TRUE(got.known && !got.pending && !got.blocked);
+    ASSERT_TRUE(got.base.present && got.base.chapter_uid == 102 && got.base.chapter_offset == 600);
+    ASSERT_TRUE(got.base.updated == 4900000555LL);
+    ASSERT_TRUE(got.local_unresolved);
+    ASSERT_TRUE(got.cloud_target_pending);
+    ASSERT_EQ_INT(got.cloud_target_unit, WR_SYNC_UNIT_UTF16);
+    ASSERT_TRUE(!wr_sync_record_has_local_position(&got));
+    ASSERT_TRUE(wr_sync_record_has_pending_cloud_target(&got));
+    fclose(fp);
+
+    /* Truncated WRQ2 (92 bytes) -> WR_ERR_ARCHIVE */
+    fp = tmpfile();
+    ASSERT_EQ_INT(fwrite(raw, 1, 92, fp), 92);
+    ASSERT_EQ_INT(fseek(fp, 0, SEEK_SET), 0);
+    ASSERT_EQ_INT(wr_sync_read_fp(fp, &got), WR_ERR_ARCHIVE);
+    fclose(fp);
+
+    /* Trailing byte after 96-byte WRQ2 -> WR_ERR_ARCHIVE */
+    raw[96] = 0u;
+    fp = tmpfile();
+    ASSERT_EQ_INT(fwrite(raw, 1, 97, fp), 97);
+    ASSERT_EQ_INT(fseek(fp, 0, SEEK_SET), 0);
+    ASSERT_EQ_INT(wr_sync_read_fp(fp, &got), WR_ERR_ARCHIVE);
+    fclose(fp);
+
+    /* Bit flip in unit word (offset 88) -> CRC mismatch WR_ERR_ARCHIVE */
+    uint8_t bad_raw[96];
+    memcpy(bad_raw, raw, 96);
+    bad_raw[88] ^= 0x01u;
+    fp = tmpfile();
+    ASSERT_EQ_INT(fwrite(bad_raw, 1, 96, fp), 96);
+    ASSERT_EQ_INT(fseek(fp, 0, SEEK_SET), 0);
+    ASSERT_EQ_INT(wr_sync_read_fp(fp, &got), WR_ERR_ARCHIVE);
+    fclose(fp);
+
+    /* Invalid unit enum (3) even with recomputed valid CRC -> WR_ERR_ARCHIVE */
+    memcpy(bad_raw, raw, 96);
+    bad_raw[88] = 3u;
+    uint32_t crc = wr_crc32(0u, bad_raw, 92u);
+    bad_raw[92] = (uint8_t)(crc & 0xFFu);
+    bad_raw[93] = (uint8_t)((crc >> 8) & 0xFFu);
+    bad_raw[94] = (uint8_t)((crc >> 16) & 0xFFu);
+    bad_raw[95] = (uint8_t)((crc >> 24) & 0xFFu);
+    fp = tmpfile();
+    ASSERT_EQ_INT(fwrite(bad_raw, 1, 96, fp), 96);
+    ASSERT_EQ_INT(fseek(fp, 0, SEEK_SET), 0);
+    ASSERT_EQ_INT(wr_sync_read_fp(fp, &got), WR_ERR_ARCHIVE);
+    fclose(fp);
+
+    /* Invalid flags (> 63) even with recomputed valid CRC -> WR_ERR_ARCHIVE */
+    memcpy(bad_raw, raw, 96);
+    bad_raw[40] = 64u | bad_raw[40];
+    crc = wr_crc32(0u, bad_raw, 92u);
+    bad_raw[92] = (uint8_t)(crc & 0xFFu);
+    bad_raw[93] = (uint8_t)((crc >> 8) & 0xFFu);
+    bad_raw[94] = (uint8_t)((crc >> 16) & 0xFFu);
+    bad_raw[95] = (uint8_t)((crc >> 24) & 0xFFu);
+    fp = tmpfile();
+    ASSERT_EQ_INT(fwrite(bad_raw, 1, 96, fp), 96);
+    ASSERT_EQ_INT(fseek(fp, 0, SEEK_SET), 0);
+    ASSERT_EQ_INT(wr_sync_read_fp(fp, &got), WR_ERR_ARCHIVE);
+    fclose(fp);
+
+    /* Structural invariant rejections for local_unresolved records */
+    wr_sync_record_t inv = rec;
+    inv.local.offset = 600u; /* NEVER allow unconverted UTF-16 offset in local.offset */
+    ASSERT_TRUE(!wr_sync_record_is_valid(&inv));
+
+    inv = rec;
+    inv.local.uid = 102;
+    ASSERT_TRUE(!wr_sync_record_is_valid(&inv));
+
+    inv = rec;
+    inv.pending = true;
+    ASSERT_TRUE(!wr_sync_record_is_valid(&inv));
+
+    inv = rec;
+    inv.cloud_target_pending = false;
+    ASSERT_TRUE(!wr_sync_record_is_valid(&inv));
+
+    inv = rec;
+    inv.cloud_target_unit = WR_SYNC_UNIT_UTF8;
+    ASSERT_TRUE(!wr_sync_record_is_valid(&inv));
+
+    inv = rec;
+    inv.units = 601; /* must match base.chapter_offset */
+    ASSERT_TRUE(!wr_sync_record_is_valid(&inv));
 }
 
 /* ============================================================================
@@ -703,7 +861,7 @@ static void test_p1_scenario1_adopt_verified_and_sync(void) {
     bad_pos.offset = 599;
     ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_SYNC", 3, &bad_pos, &mock.server_prog, &out), WR_ERR_INVALID_ARG);
 
-    /* Verify adopt_cloud with local_pos == NULL writes .wrq only (no .wrp) */
+    /* Verify adopt_cloud with local_pos == NULL writes WRQ2 .wrq only (no .wrp) */
     wr_progress_t verified = {0};
     ASSERT_EQ_INT(wr_book_get_progress(c, "B_SYNC", &verified), WR_OK);
     ASSERT_EQ_INT(mock.get_calls, 1);
@@ -716,6 +874,32 @@ static void test_p1_scenario1_adopt_verified_and_sync(void) {
     ASSERT_TRUE(!file_exists_reg(no_wrp_path));
     ASSERT_TRUE(file_exists_reg(no_wrq_path));
     ASSERT_TRUE(out.known && !out.pending && !out.blocked && out.base.chapter_offset == 600);
+    ASSERT_TRUE(out.local_unresolved && out.cloud_target_pending);
+    ASSERT_EQ_INT(out.cloud_target_unit, WR_SYNC_UNIT_UTF16);
+    ASSERT_EQ_INT(out.local.uid, -1);
+    ASSERT_EQ_INT(out.local.offset, 0);
+    ASSERT_TRUE(!wr_sync_record_has_local_position(&out));
+    ASSERT_TRUE(wr_sync_record_has_pending_cloud_target(&out));
+
+    /* Destroy & recreate client: unresolved WRQ2 must NEVER be loaded as local UTF-8 position! */
+    wr_client_destroy(c);
+    c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+
+    wr_sync_record_t no_wrp_rec = {0};
+    ASSERT_EQ_INT(wr_sync_load_record(c, "B_NO_WRP", 1, &no_wrp_rec), WR_OK);
+    ASSERT_TRUE(wr_sync_record_has_pending_cloud_target(&no_wrp_rec));
+    ASSERT_TRUE(!wr_sync_record_has_local_position(&no_wrp_rec));
+    ASSERT_EQ_INT(no_wrp_rec.local.uid, -1);
+    ASSERT_EQ_INT(no_wrp_rec.local.offset, 0);
+    ASSERT_EQ_INT(no_wrp_rec.base.chapter_offset, 600);
+
+    wr_position_t no_wrp_pos = { .uid = 999, .offset = 999 };
+    ASSERT_EQ_INT(wr_sync_load_position(c, "B_NO_WRP", 1, &no_wrp_pos), WR_ERR_STORAGE);
+    ASSERT_EQ_INT(no_wrp_pos.uid, 999); /* untouched */
+    ASSERT_EQ_INT(no_wrp_pos.offset, 999);
 
     /* Adopt verified 600 with valid local_pos (no old WRQ/WRP) */
     ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_SYNC", 3, &pos_600, &verified, &out), WR_OK);
@@ -1182,9 +1366,307 @@ static void test_p1_scenario4_failures_and_idempotent_retry(void) {
     ASSERT_EQ_INT(rm_rf(root), 0);
 }
 
+/* ============================================================================
+ * 7. Plan B Round-2 P1-2: Unresolved Cloud Target vs Valid .wrp & Pending .wrq
+ * ========================================================================== */
+
+static long file_byte_size(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    return (long)st.st_size;
+}
+
+static wr_client_t *create_sync_client(wr_hal_t *hal, const char *vid, const char *root) {
+    wr_client_t *c = wr_client_create(hal, NULL);
+    if (!c) return NULL;
+    wr_session_t sess;
+    memset(&sess, 0, sizeof(sess));
+    snprintf(sess.vid, sizeof(sess.vid), "%s", vid);
+    snprintf(sess.access_token, sizeof(sess.access_token), "tok");
+    if (wr_client_set_session(c, &sess) != WR_OK ||
+        wr_client_set_cache_dir(c, root) != WR_OK) {
+        wr_client_destroy(c);
+        return NULL;
+    }
+    return c;
+}
+
+static void test_p1_2_unresolved_cloud_target_persistence_and_guards(void) {
+    char root[] = "/tmp/wr_sync_p12_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    sync_mock_t mock;
+    memset(&mock, 0, sizeof(mock));
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = sync_mock_http,
+        .now_ms = sync_mock_now_ms, .random_bytes = sync_mock_random
+    };
+    wr_client_t *c = create_sync_client(&hal, "30001", root);
+    ASSERT_TRUE(c != NULL);
+
+    wr_progress_t cloud_600 = {
+        .present = true, .chapter_uid = 102, .chapter_idx = 2,
+        .chapter_offset = 600, .percent = 25, .updated = 1735490000LL
+    };
+
+    /* Case 1: No old progress (B_NO_WRP) -> adopt_cloud(local_pos=NULL) -> restart */
+    {
+        wr_sync_record_t out = {0};
+        ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_NO_WRP", 1, NULL, &cloud_600, &out), WR_OK);
+        ASSERT_TRUE(out.local_unresolved && out.cloud_target_pending);
+        ASSERT_EQ_INT(out.cloud_target_unit, WR_SYNC_UNIT_UTF16);
+        ASSERT_EQ_INT(out.local.uid, -1);
+        ASSERT_EQ_INT(out.local.offset, 0);
+        ASSERT_EQ_INT(out.units, 600);
+        ASSERT_TRUE(out.known && !out.pending && !out.blocked);
+
+        char wrp_p[WR_PATH_CAP], wrq_p[WR_PATH_CAP];
+        ASSERT_EQ_INT(wr_store_progress_path(c, "B_NO_WRP", 1, "wrp", wrp_p, sizeof(wrp_p)), WR_OK);
+        ASSERT_EQ_INT(wr_store_progress_path(c, "B_NO_WRP", 1, "wrq", wrq_p, sizeof(wrq_p)), WR_OK);
+        ASSERT_TRUE(!file_exists_reg(wrp_p));
+        ASSERT_EQ_INT(file_byte_size(wrq_p), 96L); /* WRQ2 */
+
+        /* Destroy & recreate client */
+        wr_client_destroy(c);
+        c = create_sync_client(&hal, "30001", root);
+        ASSERT_TRUE(c != NULL);
+
+        wr_sync_record_t rec = {0};
+        ASSERT_EQ_INT(wr_sync_load_record(c, "B_NO_WRP", 1, &rec), WR_OK);
+        ASSERT_TRUE(wr_sync_record_has_pending_cloud_target(&rec));
+        ASSERT_TRUE(!wr_sync_record_has_local_position(&rec));
+        ASSERT_EQ_INT(rec.base.chapter_uid, 102);
+        ASSERT_EQ_INT(rec.base.chapter_offset, 600);
+        ASSERT_EQ_INT(rec.cloud_target_unit, WR_SYNC_UNIT_UTF16);
+        ASSERT_EQ_INT(rec.local.uid, -1);
+        ASSERT_EQ_INT(rec.local.offset, 0);
+
+        /* Must NEVER recover unconverted 600 as a local UTF-8 byte position */
+        wr_position_t pos = { .uid = 77, .offset = 77 };
+        ASSERT_EQ_INT(wr_sync_load_position(c, "B_NO_WRP", 1, &pos), WR_ERR_STORAGE);
+        ASSERT_EQ_INT(pos.uid, 77);
+        ASSERT_EQ_INT(pos.offset, 77);
+
+        /* Guard rails: cannot write .wrp, keep_local, or POST an unresolved record */
+        ASSERT_EQ_INT(wr_sync_save_record(c, "B_NO_WRP", 1, &rec, true), WR_ERR_INVALID_ARG);
+        ASSERT_EQ_INT(wr_sync_resolve_keep_local(c, "B_NO_WRP", 1, &cloud_600, &out), WR_ERR_INVALID_ARG);
+        wr_book_t b_no_wrp = { .book_id = "B_NO_WRP", .version = 1, .format = WR_FORMAT_EPUB };
+        wr_err_t sync_err = WR_OK;
+        ASSERT_EQ_INT(wr_sync_once(c, &b_no_wrp, &rec, "+08:00", "unres", NULL, NULL, NULL, &sync_err),
+                      WR_SYNC_RETRY);
+        ASSERT_EQ_INT(sync_err, WR_ERR_INVALID_ARG);
+        ASSERT_EQ_INT(mock.get_calls, 0);
+        ASSERT_EQ_INT(mock.post_calls, 0);
+
+        /* If a corrupt .wrp is present alongside WRQ2, load_position reports WR_ERR_ARCHIVE (never 600) */
+        FILE *cfp = fopen(wrp_p, "wb");
+        ASSERT_TRUE(cfp != NULL);
+        fputs("corrupt-wrp", cfp);
+        fclose(cfp);
+        ASSERT_EQ_INT(wr_sync_load_position(c, "B_NO_WRP", 1, &pos), WR_ERR_ARCHIVE);
+        ASSERT_EQ_INT(remove(wrp_p), 0);
+    }
+
+    /* Case 2: Existing valid .wrp preserved across unresolved adoption + queue_local upgrades cleanly */
+    {
+        wr_position_t existing_wrp = {
+            .uid = 101, .offset = 420,
+            .chapter = 1, .chapters = 10, .page = 3, .pages = 12,
+            .sequence = 5, .updated = 1735400000LL
+        };
+        ASSERT_EQ_INT(wr_sync_save_position(c, "B_HAS_WRP", 1, &existing_wrp), WR_OK);
+
+        wr_sync_record_t adopted = {0};
+        ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_HAS_WRP", 1, NULL, &cloud_600, &adopted), WR_OK);
+        ASSERT_TRUE(adopted.local_unresolved && adopted.cloud_target_pending);
+        ASSERT_EQ_INT(adopted.local.sequence, 5);
+
+        /* Restart client */
+        wr_client_destroy(c);
+        c = create_sync_client(&hal, "30001", root);
+        ASSERT_TRUE(c != NULL);
+
+        /* Existing valid .wrp MUST NOT be shadowed or overwritten by unconverted 600 */
+        wr_position_t pos = {0};
+        ASSERT_EQ_INT(wr_sync_load_position(c, "B_HAS_WRP", 1, &pos), WR_OK);
+        ASSERT_EQ_INT(pos.uid, 101);
+        ASSERT_EQ_INT(pos.offset, 420);
+        ASSERT_EQ_INT(pos.sequence, 5);
+
+        wr_sync_record_t rec = {0};
+        ASSERT_EQ_INT(wr_sync_load_record(c, "B_HAS_WRP", 1, &rec), WR_OK);
+        ASSERT_TRUE(wr_sync_record_has_pending_cloud_target(&rec));
+        ASSERT_TRUE(!wr_sync_record_has_local_position(&rec));
+        ASSERT_EQ_INT(rec.base.chapter_offset, 600);
+
+        /* User queues a local update -> preserves base=600 from WRQ2, clears unresolved flags, bumps seq */
+        wr_sync_record_t q610 = make_local_update(102, 1200, 610, 6, 30);
+        wr_sync_record_t queued = {0};
+        ASSERT_EQ_INT(wr_sync_queue_local(c, "B_HAS_WRP", 1, &q610, &queued), WR_OK);
+        ASSERT_TRUE(queued.known && queued.pending && !queued.blocked);
+        ASSERT_EQ_INT(queued.base.chapter_offset, 600);
+        ASSERT_TRUE(!queued.local_unresolved && !queued.cloud_target_pending);
+        ASSERT_EQ_INT(queued.cloud_target_unit, WR_SYNC_UNIT_NONE);
+        ASSERT_EQ_INT(queued.local.sequence, 6); /* > 5 */
+
+        char wrq_p[WR_PATH_CAP];
+        ASSERT_EQ_INT(wr_store_progress_path(c, "B_HAS_WRP", 1, "wrq", wrq_p, sizeof(wrq_p)), WR_OK);
+        ASSERT_EQ_INT(file_byte_size(wrq_p), 92L); /* back to WRQ1 */
+    }
+
+    /* Case 3: Existing pending local .wrq MUST be preserved when adopt_cloud lacks user confirmation */
+    {
+        wr_sync_record_t q_local = make_local_update(101, 500, 250, 4, 45);
+        wr_sync_record_t committed = {0};
+        ASSERT_EQ_INT(wr_sync_queue_local(c, "B_PENDING", 1, &q_local, &committed), WR_OK);
+        ASSERT_TRUE(committed.pending && !committed.blocked && committed.local.sequence == 1);
+
+        wr_sync_record_t out = {0};
+        /* Unconfirmed adopt_cloud refuses BOTH local_pos=NULL and valid local_pos */
+        ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_PENDING", 1, NULL, &cloud_600, &out), WR_ERR_ABORTED);
+        wr_position_t pos_1187 = {
+            .uid = 102, .offset = 1187,
+            .chapter = 2, .chapters = 10, .page = 5, .pages = 20,
+            .sequence = 0, .updated = 1735490000LL
+        };
+        ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_PENDING", 1, &pos_1187, &cloud_600, &out), WR_ERR_ABORTED);
+
+        /* Restart and verify pending local record & .wrp on disk are 100% untouched */
+        wr_client_destroy(c);
+        c = create_sync_client(&hal, "30001", root);
+        ASSERT_TRUE(c != NULL);
+
+        wr_sync_record_t disk_rec = {0};
+        wr_position_t disk_pos = {0};
+        ASSERT_EQ_INT(wr_sync_load_record(c, "B_PENDING", 1, &disk_rec), WR_OK);
+        ASSERT_EQ_INT(wr_sync_load_position(c, "B_PENDING", 1, &disk_pos), WR_OK);
+        ASSERT_TRUE(disk_rec.pending && !disk_rec.blocked && !disk_rec.local_unresolved);
+        ASSERT_EQ_INT(disk_rec.local.uid, 101);
+        ASSERT_EQ_INT(disk_rec.local.offset, 500);
+        ASSERT_EQ_INT(disk_rec.units, 250);
+        ASSERT_EQ_INT(disk_rec.reading_time, 45);
+        ASSERT_EQ_INT(disk_pos.offset, 500);
+    }
+
+    /* Case 4: Explicit conflict resolution resolve_use_cloud(NULL) -> restart -> finalize */
+    {
+        wr_sync_record_t q_conf = make_local_update(101, 500, 250, 4, 40);
+        wr_sync_record_t disk = {0};
+        ASSERT_EQ_INT(wr_sync_queue_local(c, "B_CONFLICT", 2, &q_conf, &disk), WR_OK);
+        disk.blocked = true;
+        ASSERT_EQ_INT(wr_sync_save_record(c, "B_CONFLICT", 2, &disk, false), WR_OK);
+        ASSERT_EQ_INT(disk.local.sequence, 1);
+
+        /* User explicitly chooses "Use cloud" before chapter 102 is unpacked */
+        wr_sync_record_t res = {0};
+        ASSERT_EQ_INT(wr_sync_resolve_use_cloud(c, "B_CONFLICT", 2, NULL, &cloud_600, &res), WR_OK);
+        ASSERT_TRUE(res.known && !res.pending && !res.blocked);
+        ASSERT_TRUE(res.local_unresolved && res.cloud_target_pending);
+        ASSERT_EQ_INT(res.cloud_target_unit, WR_SYNC_UNIT_UTF16);
+        ASSERT_EQ_INT(res.local.uid, -1);
+        ASSERT_EQ_INT(res.local.offset, 0);
+        ASSERT_EQ_INT(res.local.sequence, 1);
+        ASSERT_EQ_INT(res.base.chapter_uid, 102);
+        ASSERT_EQ_INT(res.base.chapter_offset, 600);
+
+        /* Restart before conversion finishes */
+        wr_client_destroy(c);
+        c = create_sync_client(&hal, "30001", root);
+        ASSERT_TRUE(c != NULL);
+
+        wr_sync_record_t loaded = {0};
+        ASSERT_EQ_INT(wr_sync_load_record(c, "B_CONFLICT", 2, &loaded), WR_OK);
+        ASSERT_TRUE(wr_sync_record_has_pending_cloud_target(&loaded));
+        ASSERT_TRUE(!wr_sync_record_has_local_position(&loaded));
+        ASSERT_TRUE(loaded.known && !loaded.pending && !loaded.blocked);
+        ASSERT_EQ_INT(loaded.base.chapter_offset, 600);
+
+        /* Existing valid .wrp (500) was NOT corrupted with unconverted 600 */
+        wr_position_t pos = {0};
+        ASSERT_EQ_INT(wr_sync_load_position(c, "B_CONFLICT", 2, &pos), WR_OK);
+        ASSERT_EQ_INT(pos.uid, 101);
+        ASSERT_EQ_INT(pos.offset, 500);
+
+        /* Chapter 102 unpacks and converts 600 -> 1187 -> finalize adoption -> restart */
+        wr_position_t pos_1187 = {
+            .uid = 102, .offset = 1187,
+            .chapter = 2, .chapters = 10, .page = 5, .pages = 20,
+            .sequence = 0, .updated = 1735490000LL
+        };
+        ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_CONFLICT", 2, &pos_1187, &cloud_600, &res), WR_OK);
+        ASSERT_TRUE(wr_sync_record_has_local_position(&res));
+        ASSERT_TRUE(!wr_sync_record_has_pending_cloud_target(&res));
+        ASSERT_EQ_INT(res.local.sequence, 2);
+
+        wr_client_destroy(c);
+        c = create_sync_client(&hal, "30001", root);
+        ASSERT_TRUE(c != NULL);
+
+        ASSERT_EQ_INT(wr_sync_load_position(c, "B_CONFLICT", 2, &pos), WR_OK);
+        ASSERT_EQ_INT(pos.uid, 102);
+        ASSERT_EQ_INT(pos.offset, 1187);
+        ASSERT_EQ_INT(pos.sequence, 2);
+        ASSERT_EQ_INT(wr_sync_load_record(c, "B_CONFLICT", 2, &loaded), WR_OK);
+        ASSERT_TRUE(wr_sync_record_has_local_position(&loaded));
+        ASSERT_TRUE(!wr_sync_record_has_pending_cloud_target(&loaded));
+        ASSERT_TRUE(loaded.known && !loaded.pending && !loaded.blocked);
+        ASSERT_EQ_INT(loaded.base.chapter_offset, 600);
+        ASSERT_EQ_INT(loaded.local.offset, 1187);
+    }
+
+    /* Case 5: Pure ASCII 600 (converted) vs unconverted 600 are unambiguously distinct */
+    {
+        wr_position_t ascii_600 = {
+            .uid = 102, .offset = 600,
+            .chapter = 2, .chapters = 10, .page = 3, .pages = 10,
+            .sequence = 0, .updated = 1735490000LL
+        };
+        wr_sync_record_t r_ascii = {0}, r_unconv = {0};
+        ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_ASCII_600", 1, &ascii_600, &cloud_600, &r_ascii), WR_OK);
+        ASSERT_EQ_INT(wr_sync_adopt_cloud(c, "B_UNCONV_600", 1, NULL, &cloud_600, &r_unconv), WR_OK);
+
+        char wrq_a[WR_PATH_CAP], wrq_u[WR_PATH_CAP], wrp_a[WR_PATH_CAP], wrp_u[WR_PATH_CAP];
+        ASSERT_EQ_INT(wr_store_progress_path(c, "B_ASCII_600", 1, "wrq", wrq_a, sizeof(wrq_a)), WR_OK);
+        ASSERT_EQ_INT(wr_store_progress_path(c, "B_UNCONV_600", 1, "wrq", wrq_u, sizeof(wrq_u)), WR_OK);
+        ASSERT_EQ_INT(wr_store_progress_path(c, "B_ASCII_600", 1, "wrp", wrp_a, sizeof(wrp_a)), WR_OK);
+        ASSERT_EQ_INT(wr_store_progress_path(c, "B_UNCONV_600", 1, "wrp", wrp_u, sizeof(wrp_u)), WR_OK);
+        ASSERT_EQ_INT(file_byte_size(wrq_a), 92L); /* WRQ1 */
+        ASSERT_EQ_INT(file_byte_size(wrq_u), 96L); /* WRQ2 */
+        ASSERT_TRUE(file_exists_reg(wrp_a));
+        ASSERT_TRUE(!file_exists_reg(wrp_u));
+
+        /* Restart and verify both states cleanly */
+        wr_client_destroy(c);
+        c = create_sync_client(&hal, "30001", root);
+        ASSERT_TRUE(c != NULL);
+
+        wr_sync_record_t la = {0}, lu = {0};
+        wr_position_t pa = {0}, pu = {0};
+        ASSERT_EQ_INT(wr_sync_load_record(c, "B_ASCII_600", 1, &la), WR_OK);
+        ASSERT_EQ_INT(wr_sync_load_record(c, "B_UNCONV_600", 1, &lu), WR_OK);
+        ASSERT_TRUE(wr_sync_record_has_local_position(&la));
+        ASSERT_TRUE(!wr_sync_record_has_pending_cloud_target(&la));
+        ASSERT_EQ_INT(la.local.offset, 600);
+        ASSERT_EQ_INT(la.units, 600);
+        ASSERT_EQ_INT(wr_sync_load_position(c, "B_ASCII_600", 1, &pa), WR_OK);
+        ASSERT_EQ_INT(pa.offset, 600);
+
+        ASSERT_TRUE(!wr_sync_record_has_local_position(&lu));
+        ASSERT_TRUE(wr_sync_record_has_pending_cloud_target(&lu));
+        ASSERT_EQ_INT(lu.local.uid, -1);
+        ASSERT_EQ_INT(lu.local.offset, 0);
+        ASSERT_EQ_INT(lu.units, 600);
+        ASSERT_EQ_INT(wr_sync_load_position(c, "B_UNCONV_600", 1, &pu), WR_ERR_STORAGE);
+    }
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
 int main(void) {
     RUN_TEST(test_wrp_wire_formats);
     RUN_TEST(test_wrq_wire_and_invariants);
+    RUN_TEST(test_wrq2_wire_and_corruption);
     RUN_TEST(test_atomic_persistence_and_wal_recovery);
     RUN_TEST(test_utf8_utf16_offsets);
     RUN_TEST(test_sync_state_machine);
@@ -1192,6 +1674,7 @@ int main(void) {
     RUN_TEST(test_p1_scenario2_conflict_and_resolutions);
     RUN_TEST(test_p1_scenario3_inflight_advance_no_rollback);
     RUN_TEST(test_p1_scenario4_failures_and_idempotent_retry);
+    RUN_TEST(test_p1_2_unresolved_cloud_target_persistence_and_guards);
 
     printf("\nSummary: %d/%d sync tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? 0 : 1;

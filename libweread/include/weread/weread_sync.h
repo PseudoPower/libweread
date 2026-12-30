@@ -9,13 +9,14 @@ extern "C" {
 #endif
 
 /* ============================================================================
- * Crash-Safe Progress & Cloud Sync (WRP1/2/3 + WRQ1, pure C11, < 512 B stack)
+ * Crash-Safe Progress & Cloud Sync (WRP1/2/3 + WRQ1/2, pure C11, < 512 B stack)
  * ========================================================================== */
 
 #define WR_WRP1_MAGIC 0x31505257u /* "WRP1" (16 B) */
 #define WR_WRP2_MAGIC 0x32505257u /* "WRP2" (36 B) */
 #define WR_WRP3_MAGIC 0x33505257u /* "WRP3" (44 B) */
 #define WR_WRQ1_MAGIC 0x31515257u /* "WRQ1" (92 B, 23 LE uint32 words) */
+#define WR_WRQ2_MAGIC 0x32515257u /* "WRQ2" (96 B, 24 LE uint32 words) */
 
 #define WR_SYNC_MAX_TEXT_BYTES   (512u * 1024u)
 #define WR_SYNC_MAX_CHAPTERS     16384u
@@ -32,20 +33,34 @@ typedef struct {
     int64_t  updated;   /* Unix seconds when saved (0 for legacy WRP1/WRP2 or unsynced clock) */
 } wr_position_t;
 
+typedef enum {
+    WR_SYNC_UNIT_NONE  = 0,
+    WR_SYNC_UNIT_UTF16 = 1,
+    WR_SYNC_UNIT_UTF8  = 2
+} wr_sync_offset_unit_t;
+
 /* Durable write-ahead sync record per account & book edition.
  * Freezes the last acknowledged cloud baseline while local changes are pending.
+ * When a verified cloud position is adopted before the target chapter is unpacked
+ * (local_pos == NULL), WRQ2 persists local_unresolved=true, cloud_target_pending=true,
+ * and cloud_target_unit=WR_SYNC_UNIT_UTF16 so callers can convert and restore after
+ * restart without ever storing an unconverted UTF-16 offset in local.offset or .wrp.
+ * Resolved records continue to serialize as 92-byte WRQ1 for backward compatibility.
  * Never persists session tokens or book text. */
 typedef struct {
-    wr_position_t local;
-    int32_t       units;            /* WeRead external UTF-16 chapter_offset (>= 0, <= local.offset) */
-    int32_t       chapter_idx;      /* 1-based chapter index (> 0) */
-    int32_t       chapter_progress; /* 0..100 */
-    int32_t       book_progress;    /* -1..100 (-1 omits overall percent) */
-    int32_t       reading_time;     /* 0..WR_SYNC_MAX_READING_TIME seconds */
-    bool          pending;
-    bool          blocked;
-    bool          known;
-    wr_progress_t base;
+    wr_position_t         local;
+    int32_t               units;                /* WeRead external UTF-16 chapter_offset (>= 0; <= local.offset when resolved) */
+    int32_t               chapter_idx;          /* 1-based chapter index (> 0) */
+    int32_t               chapter_progress;     /* 0..100 */
+    int32_t               book_progress;        /* -1..100 (-1 omits overall percent) */
+    int32_t               reading_time;         /* 0..WR_SYNC_MAX_READING_TIME seconds */
+    bool                  pending;
+    bool                  blocked;
+    bool                  known;
+    wr_progress_t         base;
+    bool                  local_unresolved;     /* true when local.* is unset (WRQ2 pending cloud adoption) */
+    bool                  cloud_target_pending; /* true when base/units hold an unconverted cloud target */
+    wr_sync_offset_unit_t cloud_target_unit;    /* unit of pending cloud target (WR_SYNC_UNIT_UTF16 when pending) */
 } wr_sync_record_t;
 
 typedef enum {
@@ -61,6 +76,14 @@ typedef bool (*wr_sync_guard_cb)(void *ctx);
 /* Structural invariant checks */
 bool wr_position_is_valid(const wr_position_t *pos);
 bool wr_sync_record_is_valid(const wr_sync_record_t *rec);
+
+static inline bool wr_sync_record_has_local_position(const wr_sync_record_t *rec) {
+    return rec != NULL && !rec->local_unresolved && wr_sync_record_is_valid(rec);
+}
+
+static inline bool wr_sync_record_has_pending_cloud_target(const wr_sync_record_t *rec) {
+    return rec != NULL && rec->cloud_target_pending && wr_sync_record_is_valid(rec);
+}
 
 /* Exact little-endian wire serialization & parsing (IEEE CRC-32 + exact EOF check) */
 wr_err_t wr_position_write_fp(FILE *fp, const wr_position_t *pos);
@@ -90,15 +113,20 @@ wr_err_t wr_sync_queue_local(wr_client_t *client, const char *book_id, int32_t v
 /* Adopt a server-verified cloud progress (from GET /book/getProgress, NEVER from an
  * unverified shelf hint) as the confirmed baseline in .wrq (known=true, pending=false,
  * blocked=false). Rejects absent or invalid cloud progress (present=false,
- * chapter_uid < 0, or chapter_offset < 0). Also updates .wrp when local_pos is valid. */
+ * chapter_uid < 0, or chapter_offset < 0). Refuses to overwrite an existing unconfirmed
+ * pending local update on disk (returns WR_ERR_ABORTED, leaving disk untouched).
+ * When local_pos is provided and valid, writes WRQ1 + .wrp; when local_pos is NULL
+ * (or uid == -1), persists an unconverted WRQ2 cloud target without writing .wrp. */
 wr_err_t wr_sync_adopt_cloud(wr_client_t *client, const char *book_id, int32_t version,
                              const wr_position_t *local_pos,
                              const wr_progress_t *verified_cloud,
                              wr_sync_record_t *out_committed);
 
-/* Explicit conflict resolution ("Use cloud"): adopts observed_cloud as both the local
- * position (.wrp + .wrq) and confirmed cloud baseline (known=true, pending=false,
- * blocked=false). Rejects absent or invalid observed_cloud. */
+/* Explicit conflict resolution ("Use cloud"): allowed to clear existing pending/blocked
+ * local state on disk and adopt observed_cloud as confirmed baseline (known=true,
+ * pending=false, blocked=false). Rejects absent or invalid observed_cloud.
+ * Writes WRQ1 + .wrp when cloud_local_pos is provided and converted; when
+ * cloud_local_pos is NULL (chapter not unpacked yet), writes WRQ2 without touching .wrp. */
 wr_err_t wr_sync_resolve_use_cloud(wr_client_t *client, const char *book_id, int32_t version,
                                    const wr_position_t *cloud_local_pos,
                                    const wr_progress_t *observed_cloud,

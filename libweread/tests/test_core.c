@@ -1789,6 +1789,223 @@ static void test_raw_chapter_wrz(void) {
     ASSERT_EQ_INT(rm_rf(root), 0);
 }
 
+/* ============================================================================
+ * 15. Plan B Round-2 P0-2: wr_shelf_fetch_books Protocol Success vs Completeness
+ * ========================================================================== */
+
+typedef struct {
+    const char *response_json;
+    int         http_status;
+} shelf_fetch_mock_t;
+
+static wr_err_t shelf_fetch_mock_http(void *ctx,
+                                      const wr_http_req_t *req,
+                                      wr_http_on_header_cb on_header,
+                                      wr_http_on_body_cb on_body,
+                                      void *cb_ctx,
+                                      wr_http_resp_t *resp) {
+    (void)on_header;
+    shelf_fetch_mock_t *m = (shelf_fetch_mock_t *)ctx;
+    resp->status_code = (m->http_status > 0) ? m->http_status : 200;
+    if (strstr(req->url, "/shelf/syncbook") != NULL && m->response_json != NULL) {
+        on_body((const uint8_t *)m->response_json, strlen(m->response_json), cb_ctx);
+        return WR_OK;
+    }
+    resp->status_code = 404;
+    return WR_OK;
+}
+
+typedef struct {
+    const char *const *req_ids;
+    size_t             req_count;
+    bool               seen[8];
+    size_t             callback_calls;
+    size_t             matched_unique;
+    size_t             duplicate_hits;
+    size_t             unexpected_ids;
+    size_t             abort_after; /* 0 = never abort */
+} shelf_completeness_ctx_t;
+
+static bool on_shelf_completeness_book(const wr_book_t *b, void *ctx) {
+    shelf_completeness_ctx_t *sc = (shelf_completeness_ctx_t *)ctx;
+    sc->callback_calls++;
+    bool found = false;
+    for (size_t i = 0u; i < sc->req_count; ++i) {
+        if (strcmp(b->book_id, sc->req_ids[i]) == 0) {
+            found = true;
+            if (sc->seen[i]) {
+                sc->duplicate_hits++;
+            } else {
+                sc->seen[i] = true;
+                sc->matched_unique++;
+            }
+            break;
+        }
+    }
+    if (!found) {
+        sc->unexpected_ids++;
+    }
+    if (sc->abort_after > 0u && sc->callback_calls >= sc->abort_after) {
+        return false;
+    }
+    return true;
+}
+
+static bool shelf_batch_is_complete(const shelf_completeness_ctx_t *sc) {
+    return sc->matched_unique == sc->req_count;
+}
+
+static void test_p0_2_shelf_fetch_completeness(void) {
+    shelf_fetch_mock_t m = { .response_json = NULL, .http_status = 200 };
+    wr_hal_t hal;
+    memset(&hal, 0, sizeof(hal));
+    hal.ctx          = &m;
+    hal.http_request = shelf_fetch_mock_http;
+    hal.now_ms       = mock_now_ms;
+    hal.random_bytes = mock_random;
+
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    wr_session_t sess = { .vid = "888001", .access_token = "tok_ok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+
+    const char *req_ids[4] = { "B101", "B102", "B103", "B104" };
+
+    /* 1. HTTP 200 {"books":[]} -> protocol WR_OK, 0 callbacks, caller detects incomplete */
+    {
+        m.response_json = "{\"books\":[]}";
+        shelf_completeness_ctx_t sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.req_ids   = req_ids;
+        sc.req_count = 4u;
+        ASSERT_EQ_INT(wr_shelf_fetch_books(c, req_ids, 4u, on_shelf_completeness_book, &sc), WR_OK);
+        ASSERT_EQ_INT(sc.callback_calls, 0);
+        ASSERT_EQ_INT(sc.matched_unique, 0);
+        ASSERT_TRUE(!shelf_batch_is_complete(&sc));
+    }
+
+    /* 2. Missing 1 of 4 requested IDs -> WR_OK, 3 callbacks, caller detects incomplete */
+    {
+        m.response_json =
+            "{\"books\":["
+            "{\"bookId\":\"B101\",\"title\":\"T1\"},"
+            "{\"bookId\":\"B102\",\"title\":\"T2\"},"
+            "{\"bookId\":\"B104\",\"title\":\"T4\"}"
+            "]}";
+        shelf_completeness_ctx_t sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.req_ids   = req_ids;
+        sc.req_count = 4u;
+        ASSERT_EQ_INT(wr_shelf_fetch_books(c, req_ids, 4u, on_shelf_completeness_book, &sc), WR_OK);
+        ASSERT_EQ_INT(sc.callback_calls, 3);
+        ASSERT_EQ_INT(sc.matched_unique, 3);
+        ASSERT_TRUE(!sc.seen[2]);
+        ASSERT_TRUE(!shelf_batch_is_complete(&sc));
+    }
+
+    /* 3. Duplicate substituting for missing ID (count==4, B101 twice, B104 missing) */
+    {
+        m.response_json =
+            "{\"books\":["
+            "{\"bookId\":\"B101\",\"title\":\"T1\"},"
+            "{\"bookId\":\"B101\",\"title\":\"T1-dup\"},"
+            "{\"bookId\":\"B102\",\"title\":\"T2\"},"
+            "{\"bookId\":\"B103\",\"title\":\"T3\"}"
+            "]}";
+        shelf_completeness_ctx_t sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.req_ids   = req_ids;
+        sc.req_count = 4u;
+        ASSERT_EQ_INT(wr_shelf_fetch_books(c, req_ids, 4u, on_shelf_completeness_book, &sc), WR_OK);
+        ASSERT_EQ_INT(sc.callback_calls, 4);
+        ASSERT_EQ_INT(sc.matched_unique, 3);
+        ASSERT_EQ_INT(sc.duplicate_hits, 1);
+        ASSERT_TRUE(!sc.seen[3]);
+        ASSERT_TRUE(!shelf_batch_is_complete(&sc));
+    }
+
+    /* 4. Equal-count 4 wrong IDs (count==4, 0 requested IDs matched) */
+    {
+        m.response_json =
+            "{\"books\":["
+            "{\"bookId\":\"X901\",\"title\":\"W1\"},"
+            "{\"bookId\":\"X902\",\"title\":\"W2\"},"
+            "{\"bookId\":\"X903\",\"title\":\"W3\"},"
+            "{\"bookId\":\"X904\",\"title\":\"W4\"}"
+            "]}";
+        shelf_completeness_ctx_t sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.req_ids   = req_ids;
+        sc.req_count = 4u;
+        ASSERT_EQ_INT(wr_shelf_fetch_books(c, req_ids, 4u, on_shelf_completeness_book, &sc), WR_OK);
+        ASSERT_EQ_INT(sc.callback_calls, 4);
+        ASSERT_EQ_INT(sc.matched_unique, 0);
+        ASSERT_EQ_INT(sc.unexpected_ids, 4);
+        ASSERT_TRUE(!shelf_batch_is_complete(&sc));
+    }
+
+    /* 5. Complete out-of-order response passes ID-set completeness verification */
+    {
+        m.response_json =
+            "{\"books\":["
+            "{\"bookId\":\"B104\",\"title\":\"T4\"},"
+            "{\"bookId\":\"B102\",\"title\":\"T2\"},"
+            "{\"bookId\":\"B101\",\"title\":\"T1\"},"
+            "{\"bookId\":\"B103\",\"title\":\"T3\"}"
+            "]}";
+        shelf_completeness_ctx_t sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.req_ids   = req_ids;
+        sc.req_count = 4u;
+        ASSERT_EQ_INT(wr_shelf_fetch_books(c, req_ids, 4u, on_shelf_completeness_book, &sc), WR_OK);
+        ASSERT_EQ_INT(sc.callback_calls, 4);
+        ASSERT_EQ_INT(sc.matched_unique, 4);
+        ASSERT_EQ_INT(sc.duplicate_hits, 0);
+        ASSERT_EQ_INT(sc.unexpected_ids, 0);
+        ASSERT_TRUE(shelf_batch_is_complete(&sc));
+    }
+
+    /* 6. Malformed JSON & missing "books" array -> WR_ERR_JSON */
+    {
+        shelf_completeness_ctx_t sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.req_ids   = req_ids;
+        sc.req_count = 4u;
+        m.response_json = "{\"books\":[{\"bookId\":\"B101\"";
+        ASSERT_EQ_INT(wr_shelf_fetch_books(c, req_ids, 4u, on_shelf_completeness_book, &sc),
+                      WR_ERR_JSON);
+        ASSERT_EQ_INT(sc.callback_calls, 0);
+
+        m.response_json = "{}";
+        ASSERT_EQ_INT(wr_shelf_fetch_books(c, req_ids, 4u, on_shelf_completeness_book, &sc),
+                      WR_ERR_JSON);
+        ASSERT_EQ_INT(sc.callback_calls, 0);
+    }
+
+    /* 7. Callback returning false -> WR_ERR_ABORTED, stops immediately */
+    {
+        m.response_json =
+            "{\"books\":["
+            "{\"bookId\":\"B101\",\"title\":\"T1\"},"
+            "{\"bookId\":\"B102\",\"title\":\"T2\"},"
+            "{\"bookId\":\"B103\",\"title\":\"T3\"},"
+            "{\"bookId\":\"B104\",\"title\":\"T4\"}"
+            "]}";
+        shelf_completeness_ctx_t sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.req_ids     = req_ids;
+        sc.req_count   = 4u;
+        sc.abort_after = 2u;
+        ASSERT_EQ_INT(wr_shelf_fetch_books(c, req_ids, 4u, on_shelf_completeness_book, &sc),
+                      WR_ERR_ABORTED);
+        ASSERT_EQ_INT(sc.callback_calls, 2);
+        ASSERT_EQ_INT(sc.matched_unique, 2);
+        ASSERT_TRUE(!shelf_batch_is_complete(&sc));
+    }
+
+    wr_client_destroy(c);
+}
+
 int main(void) {
     RUN_TEST(test_sha256_and_anti_replay);
     RUN_TEST(test_base64_and_aes128);
@@ -1804,6 +2021,7 @@ int main(void) {
     RUN_TEST(test_store_v2);
     RUN_TEST(test_v2_migration_recovery);
     RUN_TEST(test_raw_chapter_wrz);
+    RUN_TEST(test_p0_2_shelf_fetch_completeness);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? 0 : 1;

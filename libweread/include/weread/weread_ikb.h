@@ -115,6 +115,13 @@ typedef struct {
     uint32_t standalone_ikc_checks;
 } wr_ikb_batch_stats_t;
 
+typedef struct {
+    wr_err_t book_ikb_err;        /* WR_OK if book.ikb absent or verified; WR_ERR_ARCHIVE / WR_ERR_STORAGE on failure */
+    bool     book_ikb_present;    /* true if book.ikb (or io override) was present and probed in Step 2 */
+    bool     book_ikb_verified;   /* true if book.ikb was probed and passed full header + index CRC verification */
+    size_t   standalone_resolved; /* count of UIDs independently resolved in Step 1 (standalone <uid>[t].ikc) */
+} wr_ikb_batch_report_t;
+
 /* Non-blocking chapter lookup for synchronous UI / open_chapter paths (§2.2, §6.2):
  *   1. standalone <uid>[t].ikc       -> WR_OK, source = WR_IKC_SRC_IKC
  *   2. non-missing slice in book.ikb -> WR_OK, source = WR_IKC_SRC_BOOK_IKB
@@ -145,6 +152,26 @@ wr_err_t wr_ikb_resolve_chapters_batch_io(wr_client_t *client, const wr_book_t *
                                           const ikb_io_t *book_ikb_io_override,
                                           wr_ikc_chapter_status_t *out_status,
                                           wr_ikb_batch_stats_t *out_stats);
+
+/* Extended single-pass batch query that distinguishes independently verified standalone
+ * <uid>[t].ikc entries (Step 1) from book.ikb container failures (Step 2):
+ *   - Opens and scans book.ikb at most once (never reopens corrupt book.ikb per UID).
+ *   - When book.ikb succeeds (or is absent), behaves identically to _batch_io and sets
+ *     out_report->book_ikb_err = WR_OK.
+ *   - When book.ikb fails open/header/CRC/IO verification: closes the handle immediately,
+ *     discards ALL tentative book.ikb slice matches (never publishing unverified slices),
+ *     publishes independently verified Step-1 standalone .ikc results (ready, missing-image,
+ *     or corrupt standalone) into out_status, marks all remaining non-standalone entries as
+ *     source = WR_IKC_MISSING with err = out_report->book_ikb_err (WR_ERR_ARCHIVE or
+ *     WR_ERR_STORAGE), sets out_report->book_ikb_verified = false, and returns WR_OK.
+ *   - Returns a fatal error (WR_ERR_INVALID_ARG, WR_ERR_NOT_LOGGED_IN, WR_ERR_STORAGE for
+ *     missing cache_dir, or WR_ERR_NOMEM) only when no batch output can be produced. */
+wr_err_t wr_ikb_resolve_chapters_batch_ex(wr_client_t *client, const wr_book_t *book,
+                                          const int32_t *uids, size_t count,
+                                          const ikb_io_t *book_ikb_io_override,
+                                          wr_ikc_chapter_status_t *out_status,
+                                          wr_ikb_batch_stats_t *out_stats,
+                                          wr_ikb_batch_report_t *out_report);
 
 /* Offline background materializer: if resolve finds WR_IKC_PENDING_EPUB,
  * WR_IKC_PENDING_WRC, or WR_IKC_PENDING_WRZ, migrates/unpacks to .ikc and resolves. */
