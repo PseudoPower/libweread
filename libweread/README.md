@@ -15,6 +15,8 @@ MVP 功能覆盖：
 
 ## 与 InkBook 和阅读引擎的边界（方案 B）
 
+首次进度同步、独立构建与批量目录查询的复现步骤和通过条件见[方案 B 集成验收](../docs/plan-b-acceptance.md)。
+
 按[五仓集成指南 D2、D4](https://github.com/PseudoPower/inkbook/blob/main/docs/integration-weread.md)，`libweread` 独立提供协议、目录、章节缓存和进度同步能力。CLI、下载器和 Web 客户端无需引入 `ibreader`。以下是集成目标和验收条件。
 
 | 构建配置 | 预期行为 |
