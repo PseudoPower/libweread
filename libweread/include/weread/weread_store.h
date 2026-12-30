@@ -68,21 +68,23 @@ wr_err_t wr_store_load_catalog(wr_client_t *client, const wr_book_t *book,
 
 typedef struct {
     bool epub_ready;
+    bool ikb_ready;
     uint32_t wrc_count;
     uint32_t wrt_count;
     uint32_t wrz_count;
+    uint32_t ikc_count;
     uint64_t total_bytes;
 } wr_store_book_stats_t;
 
 typedef bool (*wr_uid_cb)(int32_t uid, bool is_wrc, uint32_t bytes, void *ctx);
 
 /* Physical inventory only. The callback includes zero-byte chapter files
- * for damage detection. Its second argument is true for WRC and WRZ.
+ * for damage detection. Its second argument is true for WRC, WRZ, and IKC.
  * Check archive/receipt integrity before treating a UID as complete. */
 wr_err_t wr_store_scan_book(wr_client_t *client, const wr_book_t *book,
                             wr_store_book_stats_t *stats, wr_uid_cb cb, void *ctx);
 
-/* Delete a book version's book.epub and chapters/ tree; preserves progress/, toc.jsonl, meta.json. */
+/* Delete a book version's book.epub, book.ikb*, and chapters/ tree; preserves progress/, toc.jsonl, meta.json. */
 wr_err_t wr_store_delete_book_cache(wr_client_t *client, const wr_book_t *book);
 
 /* Discover locally stored books via books/<dir>/meta.json. */

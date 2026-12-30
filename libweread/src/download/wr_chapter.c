@@ -433,6 +433,36 @@ wr_err_t wr_raw_chapter_stat(wr_client_t *c, const wr_book_t *b, int32_t uid,
     return rc;
 }
 
+wr_err_t wr_raw_chapter_is_encrypted(wr_client_t *c, const wr_book_t *b, int32_t uid,
+                                     bool *out_encrypted) {
+    if (!c || !b || !*b->book_id || uid < 0 || !out_encrypted) return WR_ERR_INVALID_ARG;
+    if (!wr_client_is_logged_in(c)) return WR_ERR_NOT_LOGGED_IN;
+
+    uint32_t bytes = 0, crc = 0;
+    wr_err_t rc = wr_raw_chapter_stat(c, b, uid, &bytes, &crc);
+    if (rc != WR_OK) return rc;
+
+    char *path = wr_alloc(&c->hal, WR_PATH_CAP);
+    if (!path) return WR_ERR_NOMEM;
+    rc = wr_raw_chapter_path(c, b, uid, path, WR_PATH_CAP);
+    if (rc != WR_OK) {
+        wr_free(&c->hal, path);
+        return rc;
+    }
+    FILE *f = fopen(path, "rb");
+    wr_free(&c->hal, path);
+    if (!f) return WR_ERR_STORAGE;
+
+    uint8_t hdr[WRZ_HEADER_LEN];
+    if (fread(hdr, 1, WRZ_HEADER_LEN, f) != WRZ_HEADER_LEN) {
+        fclose(f);
+        return WR_ERR_ARCHIVE;
+    }
+    fclose(f);
+    *out_encrypted = (hdr[9] != 0);
+    return WR_OK;
+}
+
 static wr_err_t read_wrz_file(wr_client_t *c, const wr_book_t *b, int32_t uid,
                               wr_book_format_t *fmt_out, char key_out[256], wr_buf_t *payload_out) {
     char *path = wr_alloc(&c->hal, WR_PATH_CAP);
@@ -633,4 +663,36 @@ wr_err_t wr_raw_chapter_read_text(wr_client_t *c, const wr_book_t *b, int32_t ui
     if (!on_text) return WR_ERR_INVALID_ARG;
     wr_reader_t reader = {.on_text = on_text, .on_image = NULL, .ctx = ctx};
     return wr_unpack_raw_chapter(c, b, uid, &reader, NULL, true);
+}
+
+wr_err_t wr_raw_chapter_warm_images(wr_client_t *c, const wr_book_t *b,
+                                    const wr_chapter_t *ch) {
+    if (!c || !b || !*b->book_id || !ch || ch->chapter_uid < 0) return WR_ERR_INVALID_ARG;
+    if (!wr_client_is_logged_in(c)) return WR_ERR_NOT_LOGGED_IN;
+
+    wr_book_format_t fmt = WR_FORMAT_UNKNOWN;
+    char key[256];
+    wr_buf_t raw;
+    memset(&raw, 0, sizeof(raw));
+    wr_err_t rc = read_wrz_file(c, b, ch->chapter_uid, &fmt, key, &raw);
+    if (rc != WR_OK) return rc;
+
+    if (fmt != WR_FORMAT_EPUB) {
+        wr_buf_free(&raw);
+        return WR_OK;
+    }
+
+    bool saw_text = false;
+    wr_reader_t probe = { .on_text = wrz_discard_text, .on_image = wrz_discard_image, .ctx = &saw_text };
+    wr_download_opts_t opts = {0};
+    wr_image_reader_t *ir = wr_images_new(c, b, ch, &opts, &probe);
+    if (!ir) {
+        wr_buf_free(&raw);
+        return WR_ERR_NOMEM;
+    }
+    rc = unpack_chapter_buffer(c, fmt, key, raw.data, raw.len, false, NULL, NULL, ir);
+    if (rc == WR_OK && !wr_images_finish(ir)) rc = WR_ERR_ABORTED;
+    wr_images_free(ir);
+    wr_buf_free(&raw);
+    return rc;
 }

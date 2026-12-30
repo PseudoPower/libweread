@@ -39,6 +39,8 @@ wr_err_t wr_raw_chapter_save(wr_client_t *client, const wr_book_t *book,
                              const wr_chapter_t *chapter);
 wr_err_t wr_raw_chapter_stat(wr_client_t *client, const wr_book_t *book, int32_t uid,
                              uint32_t *bytes, uint32_t *crc32);
+wr_err_t wr_raw_chapter_is_encrypted(wr_client_t *client, const wr_book_t *book, int32_t uid,
+                                     bool *out_encrypted);
 wr_err_t wr_raw_chapter_unpack_to_wrc(wr_client_t *client, const wr_book_t *book, int32_t uid);
 wr_err_t wr_raw_chapter_read_text(wr_client_t *client, const wr_book_t *book, int32_t uid,
                                   wr_data_cb on_text, void *ctx);

@@ -11,13 +11,20 @@ static void print_usage(const char *prog) {
     fprintf(stderr,
             "weread_cli - libweread desktop / Raspberry Pi CLI reader\n\n"
             "Usage:\n"
-            "  %s [--kv <path>] [-v] <command> [args...]\n\n"
+            "  %s [--kv <path>] [--cache <dir>] [-v] <command> [args...]\n\n"
             "Commands:\n"
             "  status                                    Show deviceId and login state\n"
             "  logout                                    Clear saved local session\n"
             "  login [--qr-out <file.png>]               WeChat QR code login\n"
             "  shelf [--full] [--batch <N>]              List bookshelf (two-stage by default)\n"
             "  chapters <bookId>                         List book chapters\n"
+            "  progress <bookId> [--version <int>]       Show local WRP/WRQ & cloud progress\n"
+#ifdef WR_WITH_IKB
+            "  unpack-ikc <bookId> <uid> [--format epub|txt] [--version <int>]\n"
+            "                                            Unpack local .wrz/.wrc to .ikc\n"
+            "  merge-ikb <bookId> [--format epub|txt] [--version <int>] [--out <file.ikb>]\n"
+            "                                            Merge cached chapters to book.ikb\n"
+#endif
             "  read <bookId> <chapterUid> [options]      Download, decrypt, and print chapter\n"
             "       --format epub|txt                    Book format (default: epub)\n"
             "       --version <int>                      Book version (default: 0)\n"
@@ -307,17 +314,149 @@ static int cmd_read(wr_client_t *client, int argc, char **argv) {
 }
 
 /* ============================================================================
+ * Command: progress & optional InkBook subcommands
+ * ========================================================================== */
+
+static int cmd_progress(wr_client_t *client, int argc, char **argv) {
+    if (argc < 1) {
+        fprintf(stderr, "Usage: progress <bookId> [--version N]\n");
+        return 1;
+    }
+    const char *book_id = argv[0];
+    int32_t version = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--version") == 0 && i + 1 < argc) {
+            version = (int32_t)strtol(argv[++i], NULL, 10);
+        }
+    }
+
+    wr_position_t pos;
+    if (wr_sync_load_position(client, book_id, version, &pos) == WR_OK) {
+        printf("local.wrp : uid=%d offset=%u ch=%u/%u page=%u/%u seq=%u updated=%lld\n",
+               (int)pos.uid, (unsigned)pos.offset,
+               (unsigned)pos.chapter, (unsigned)pos.chapters,
+               (unsigned)pos.page, (unsigned)pos.pages,
+               (unsigned)pos.sequence, (long long)pos.updated);
+    } else {
+        printf("local.wrp : (none)\n");
+    }
+
+    wr_sync_record_t rec;
+    if (wr_sync_load_record(client, book_id, version, &rec) == WR_OK) {
+        printf("local.wrq : units=%d idx=%d pending=%d blocked=%d known=%d rt=%ds\n",
+               (int)rec.units, (int)rec.chapter_idx,
+               rec.pending ? 1 : 0, rec.blocked ? 1 : 0, rec.known ? 1 : 0,
+               (int)rec.reading_time);
+    }
+
+    if (wr_client_is_logged_in(client)) {
+        wr_progress_t cloud;
+        wr_err_t rc = wr_book_get_progress(client, book_id, &cloud);
+        if (rc == WR_OK) {
+            printf("cloud     : present=%d uid=%d idx=%d offset=%d percent=%d updated=%lld\n",
+                   cloud.present ? 1 : 0, (int)cloud.chapter_uid, (int)cloud.chapter_idx,
+                   (int)cloud.chapter_offset, (int)cloud.percent, (long long)cloud.updated);
+        } else {
+            print_last_error(client, rc);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+#ifdef WR_WITH_IKB
+static int cmd_unpack_ikc(wr_client_t *client, int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "Usage: unpack-ikc <bookId> <chapterUid> [--format epub|txt] [--version N]\n");
+        return 1;
+    }
+    wr_book_t book;
+    memset(&book, 0, sizeof(book));
+    snprintf(book.book_id, sizeof(book.book_id), "%s", argv[0]);
+    book.format = WR_FORMAT_EPUB;
+    int32_t uid = (int32_t)strtol(argv[1], NULL, 10);
+
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
+            const char *f = argv[++i];
+            book.format = (strcmp(f, "txt") == 0) ? WR_FORMAT_TXT : WR_FORMAT_EPUB;
+        } else if (strcmp(argv[i], "--version") == 0 && i + 1 < argc) {
+            book.version = (int32_t)strtol(argv[++i], NULL, 10);
+        }
+    }
+
+    wr_ikc_resolved_t res;
+    wr_err_t rc = wr_ikb_materialize_chapter(client, &book, uid, &res);
+    if (rc != WR_OK) {
+        print_last_error(client, rc);
+        return 1;
+    }
+    if (!wr_ikc_resolved_is_ready(&res)) {
+        fprintf(stderr, "Chapter uid=%d is not cached locally (state=%d)\n",
+                (int)uid, (int)res.source);
+        return 1;
+    }
+    printf("Ready: %s (offset=%llu size=%u utf8=%u utf16=%u imgs=%u flags=0x%04x)\n",
+           res.path, (unsigned long long)res.base_offset, (unsigned)res.slice_size,
+           (unsigned)res.text_raw_size, (unsigned)res.char_count_utf16,
+           (unsigned)res.image_count, (unsigned)res.ikc_flags);
+    return 0;
+}
+
+static int cmd_merge_ikb(wr_client_t *client, int argc, char **argv) {
+    if (argc < 1) {
+        fprintf(stderr, "Usage: merge-ikb <bookId> [--format epub|txt] [--version N] [--out <file.ikb>]\n");
+        return 1;
+    }
+    wr_book_t book;
+    memset(&book, 0, sizeof(book));
+    snprintf(book.book_id, sizeof(book.book_id), "%s", argv[0]);
+    book.format = WR_FORMAT_EPUB;
+    const char *out_path = NULL;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
+            const char *f = argv[++i];
+            book.format = (strcmp(f, "txt") == 0) ? WR_FORMAT_TXT : WR_FORMAT_EPUB;
+        } else if (strcmp(argv[i], "--version") == 0 && i + 1 < argc) {
+            book.version = (int32_t)strtol(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
+            out_path = argv[++i];
+        }
+    }
+
+    wr_err_t rc = out_path
+                      ? wr_book_export_ikb(client, &book, out_path, NULL)
+                      : wr_book_merge_to_ikb(client, &book, NULL);
+    if (rc != WR_OK) {
+        print_last_error(client, rc);
+        return 1;
+    }
+    char ikb_path[620];
+    if (!out_path && wr_ikb_book_path(client, &book, ikb_path, sizeof(ikb_path)) == WR_OK) {
+        out_path = ikb_path;
+    }
+    printf("Merged IKB1 written to %s\n", out_path ? out_path : "(book.ikb)");
+    return 0;
+}
+#endif
+
+/* ============================================================================
  * Main Entry
  * ========================================================================== */
 
 int main(int argc, char **argv) {
     const char *kv_path = NULL;
+    const char *cache_dir = NULL;
     bool verbose = false;
     int argi = 1;
 
     while (argi < argc) {
         if (strcmp(argv[argi], "--kv") == 0 && argi + 1 < argc) {
             kv_path = argv[argi + 1];
+            argi += 2;
+        } else if (strcmp(argv[argi], "--cache") == 0 && argi + 1 < argc) {
+            cache_dir = argv[argi + 1];
             argi += 2;
         } else if (strcmp(argv[argi], "-v") == 0 || strcmp(argv[argi], "--verbose") == 0) {
             verbose = true;
@@ -352,6 +491,16 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (cache_dir) {
+        wr_err_t crc = wr_client_set_cache_dir(client, cache_dir);
+        if (crc != WR_OK) {
+            fprintf(stderr, "Failed to set cache dir %s: %s\n", cache_dir, wr_err_str(crc));
+            wr_client_destroy(client);
+            wr_hal_posix_destroy(posix);
+            return 1;
+        }
+    }
+
     int exit_code = 0;
     if (strcmp(cmd, "status") == 0) {
         printf("deviceId : %s\n", wr_client_device_id(client));
@@ -372,6 +521,14 @@ int main(int argc, char **argv) {
         exit_code = cmd_shelf(client, argc - argi, argv + argi);
     } else if (strcmp(cmd, "chapters") == 0) {
         exit_code = cmd_chapters(client, argc - argi, argv + argi);
+    } else if (strcmp(cmd, "progress") == 0) {
+        exit_code = cmd_progress(client, argc - argi, argv + argi);
+#ifdef WR_WITH_IKB
+    } else if (strcmp(cmd, "unpack-ikc") == 0) {
+        exit_code = cmd_unpack_ikc(client, argc - argi, argv + argi);
+    } else if (strcmp(cmd, "merge-ikb") == 0) {
+        exit_code = cmd_merge_ikb(client, argc - argi, argv + argi);
+#endif
     } else if (strcmp(cmd, "read") == 0) {
         exit_code = cmd_read(client, argc - argi, argv + argi);
     } else {

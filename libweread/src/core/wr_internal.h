@@ -234,6 +234,8 @@ wr_err_t wr_export_chapter(wr_client_t *client, const wr_book_t *book,
                            const wr_chapter_t *chapter, const wr_reader_t *reader, wr_element_cb cb, bool offline);
 wr_err_t wr_unpack_raw_chapter(wr_client_t *client, const wr_book_t *book, int32_t uid,
                                const wr_reader_t *reader, wr_element_cb cb, bool strip_html_only);
+wr_err_t wr_raw_chapter_warm_images(wr_client_t *client, const wr_book_t *book,
+                                    const wr_chapter_t *chapter);
 void wr_images_set_element_cb(wr_image_reader_t *r, wr_element_cb on_element);
 bool wr_images_register(wr_image_reader_t *r, const char *src, const char *alt,
                         size_t offset, size_t *index);

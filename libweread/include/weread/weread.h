@@ -150,4 +150,9 @@ void wr_client_set_metadata_max_age(wr_client_t *client, uint32_t max_age_ms);
 }
 #endif
 
+#include "weread_sync.h"
+#ifdef WR_WITH_IKB
+#include "weread_ikb.h"
+#endif
+
 #endif /* WEREAD_H */

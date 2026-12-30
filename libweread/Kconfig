@@ -1,0 +1,12 @@
+menu "WeRead Library (libweread)"
+
+config WR_WITH_IKB
+    bool "Enable InkBook (.ikc/.ikb) offline chapter unpack and book merge"
+    default y
+    help
+        Compile optional InkBook (.ikc/.ikb) offline chapter unpacker,
+        legacy .wrc migration, missing-image repair, book.ikb zero-transcode
+        merger, and InkBook-scoped crash recovery helpers.
+        Requires the inkbook component.
+
+endmenu

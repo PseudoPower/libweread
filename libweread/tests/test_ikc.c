@@ -1,0 +1,1295 @@
+#define _DARWIN_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+
+#include "weread/weread.h"
+#include "weread/weread_ikb.h"
+#include "weread/weread_sync.h"
+#include "wr_internal.h"
+
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <zlib.h>
+
+static int g_tests_run = 0;
+static int g_tests_failed = 0;
+
+#define ASSERT_TRUE(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        g_tests_failed++; \
+        return; \
+    } \
+} while (0)
+
+#define ASSERT_EQ_INT(a, b) do { \
+    long long _va = (long long)(a), _vb = (long long)(b); \
+    if (_va != _vb) { \
+        fprintf(stderr, "FAIL %s:%d: %s (%lld) != %s (%lld)\n", \
+                __FILE__, __LINE__, #a, _va, #b, _vb); \
+        g_tests_failed++; \
+        return; \
+    } \
+} while (0)
+
+#define ASSERT_EQ_STR(a, b) do { \
+    if (strcmp((a), (b)) != 0) { \
+        fprintf(stderr, "FAIL %s:%d: \"%s\" != \"%s\"\n", __FILE__, __LINE__, (a), (b)); \
+        g_tests_failed++; \
+        return; \
+    } \
+} while (0)
+
+#define RUN_TEST(fn) do { \
+    int _before = g_tests_failed; \
+    g_tests_run++; \
+    fn(); \
+    if (g_tests_failed == _before) { \
+        printf("[PASS] %s\n", #fn); \
+    } \
+} while (0)
+
+static int rm_rf(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) return remove(path);
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    struct dirent *de;
+    int rc = 0;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char child[1024];
+        snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+        if (rm_rf(child) != 0) rc = -1;
+    }
+    closedir(d);
+    if (rmdir(path) != 0) rc = -1;
+    return rc;
+}
+
+static bool file_exists_reg(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static void write_stub_file(const char *path, const char *content) {
+    wr_ensure_parent_dir(path);
+    FILE *fp = fopen(path, "wb");
+    if (fp) {
+        fwrite(content, 1, strlen(content), fp);
+        fclose(fp);
+    }
+}
+
+static bool copy_file_exact(const char *src, const char *dst) {
+    wr_ensure_parent_dir(dst);
+    FILE *in = fopen(src, "rb");
+    if (!in) return false;
+    FILE *out = fopen(dst, "wb");
+    if (!out) {
+        fclose(in);
+        return false;
+    }
+    uint8_t buf[2048];
+    size_t n;
+    bool ok = true;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0u) {
+        if (fwrite(buf, 1, n, out) != n) {
+            ok = false;
+            break;
+        }
+    }
+    if (ferror(in)) ok = false;
+    if (fclose(out) != 0) ok = false;
+    fclose(in);
+    return ok;
+}
+
+static bool file_equals_str(const char *path, const char *expected) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    char buf[256];
+    size_t n = fread(buf, 1, sizeof(buf) - 1u, fp);
+    bool eof = (fgetc(fp) == EOF) && !ferror(fp);
+    fclose(fp);
+    buf[n] = '\0';
+    return eof && strcmp(buf, expected) == 0;
+}
+
+/* ============================================================================
+ * Valid Minimal PNG (400x200) & JPEG (600x300) Fixtures
+ * ========================================================================== */
+
+static const uint8_t k_valid_png[] = {
+    137, 80, 78, 71, 13, 10, 26, 10,
+    0, 0, 0, 13, 'I', 'H', 'D', 'R',
+    0, 0, 0x01, 0x90, /* width  = 400 */
+    0, 0, 0x00, 0xC8, /* height = 200 */
+    8, 2, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 'I', 'E', 'N', 'D', 174, 66, 96, 130
+};
+
+static const uint8_t k_valid_jpg[] = {
+    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00,
+    0xFF, 0xC0, 0x00, 0x07, 0x08,
+    0x01, 0x2C, /* height = 300 */
+    0x02, 0x58, /* width  = 600 */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xFF, 0xD9
+};
+
+/* ============================================================================
+ * Archive & WeRead Encryption Fixture Builders
+ * ========================================================================== */
+
+static size_t b64_encode(const uint8_t *in, size_t len, char *out) {
+    static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = ((uint32_t)in[i] << 16) |
+                     ((i + 1 < len) ? ((uint32_t)in[i + 1] << 8) : 0u) |
+                     ((i + 2 < len) ? (uint32_t)in[i + 2] : 0u);
+        out[o++] = tab[(v >> 18) & 0x3Fu];
+        out[o++] = tab[(v >> 12) & 0x3Fu];
+        out[o++] = (i + 1 < len) ? tab[(v >> 6) & 0x3Fu] : '=';
+        out[o++] = (i + 2 < len) ? tab[v & 0x3Fu] : '=';
+    }
+    out[o] = '\0';
+    return o;
+}
+
+static void put_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void append_zip_entry(wr_buf_t *zip, const char *name,
+                             const uint8_t *plain, size_t plain_len,
+                             bool use_deflate, const char *pwd) {
+    uint8_t comp_buf[8192];
+    const uint8_t *payload = plain;
+    size_t payload_len = plain_len;
+
+    if (use_deflate) {
+        z_stream s;
+        memset(&s, 0, sizeof(s));
+        deflateInit2(&s, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY);
+        s.next_in = (Bytef *)plain;
+        s.avail_in = (uInt)plain_len;
+        s.next_out = comp_buf;
+        s.avail_out = (uInt)sizeof(comp_buf);
+        int zrc = deflate(&s, Z_FINISH);
+        deflateEnd(&s);
+        if (zrc != Z_STREAM_END) abort();
+        payload = comp_buf;
+        payload_len = sizeof(comp_buf) - s.avail_out;
+    }
+
+    uint32_t crc = (uint32_t)crc32(0L, plain, (uInt)plain_len);
+    bool enc = (pwd != NULL && pwd[0] != '\0');
+    uint16_t flags = (uint16_t)(enc ? 1u : 0u);
+    uint32_t total_comp = (uint32_t)(payload_len + (enc ? 12u : 0u));
+
+    uint8_t lfh[30];
+    memset(lfh, 0, sizeof(lfh));
+    put_le32(lfh + 0, 0x04034B50u);
+    put_le16(lfh + 4, 20);
+    put_le16(lfh + 6, flags);
+    put_le16(lfh + 8, use_deflate ? 8 : 0);
+    put_le32(lfh + 14, crc);
+    put_le32(lfh + 18, total_comp);
+    put_le32(lfh + 22, (uint32_t)plain_len);
+    put_le16(lfh + 26, (uint16_t)strlen(name));
+
+    wr_buf_append(zip, lfh, sizeof(lfh));
+    wr_buf_append(zip, name, strlen(name));
+
+    if (enc) {
+        wr_zipcrypto_t zc;
+        wr_zipcrypto_init(&zc, (const uint8_t *)pwd, strlen(pwd));
+        uint8_t hdr12[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, (uint8_t)(crc >> 24) };
+        for (int i = 0; i < 12; ++i) {
+            uint8_t c = wr_zipcrypto_encrypt_byte(&zc, hdr12[i]);
+            wr_buf_append(zip, &c, 1);
+        }
+        for (size_t i = 0; i < payload_len; ++i) {
+            uint8_t c = wr_zipcrypto_encrypt_byte(&zc, payload[i]);
+            wr_buf_append(zip, &c, 1);
+        }
+    } else {
+        wr_buf_append(zip, payload, payload_len);
+    }
+}
+
+static void append_tar_entry(wr_buf_t *tar, const char *name,
+                             const uint8_t *data, size_t len) {
+    uint8_t hdr[512];
+    memset(hdr, 0, sizeof(hdr));
+    snprintf((char *)hdr, 100, "%s", name);
+    snprintf((char *)hdr + 100, 8, "%07o", 0644);
+    snprintf((char *)hdr + 124, 12, "%011lo", (unsigned long)len);
+    hdr[156] = '0';
+    memcpy(hdr + 257, "ustar", 6);
+    memset(hdr + 148, ' ', 8);
+    unsigned sum = 0;
+    for (int i = 0; i < 512; ++i) sum += hdr[i];
+    snprintf((char *)hdr + 148, 8, "%06o", sum);
+
+    wr_buf_append(tar, hdr, 512);
+    wr_buf_append(tar, data, len);
+    size_t pad = (512u - (len % 512u)) % 512u;
+    if (pad > 0u) {
+        uint8_t zeros[512];
+        memset(zeros, 0, pad);
+        wr_buf_append(tar, zeros, pad);
+    }
+}
+
+static void make_weread_encryptkey(const char *vid, const char *zip_pwd, char out_b64[128]) {
+    uint8_t key_iv[32];
+    size_t vlen = strlen(vid);
+    for (size_t i = 0; i < 32u; ++i) {
+        key_iv[i] = (uint8_t)vid[i % vlen];
+    }
+    uint8_t ct[64];
+    size_t ct_len = wr_aes128_cbc_encrypt_pkcs7(key_iv, key_iv + 16,
+                                                (const uint8_t *)zip_pwd, strlen(zip_pwd),
+                                                ct, sizeof(ct));
+    b64_encode(ct, ct_len, out_b64);
+}
+
+/* ============================================================================
+ * Mock HTTP HAL for .wrz / .wrc / tar / cover / repair tests
+ * ========================================================================== */
+
+typedef struct {
+    bool network_off;
+    bool block_chapter_dl;
+    bool block_tar_dl;
+    int  chapter_dl_calls;
+    int  tar_dl_calls;
+} ikc_mock_t;
+
+static int64_t ikc_mock_now_ms(void *ctx) {
+    (void)ctx;
+    return 1735600000000LL;
+}
+
+static void ikc_mock_random(void *ctx, uint8_t *out, size_t len) {
+    (void)ctx;
+    for (size_t i = 0; i < len; ++i) out[i] = (uint8_t)(0x11u + i);
+}
+
+static wr_err_t ikc_mock_http(void *ctx, const wr_http_req_t *req,
+                              wr_http_on_header_cb on_hdr,
+                              wr_http_on_body_cb on_body,
+                              void *cb_ctx,
+                              wr_http_resp_t *resp) {
+    ikc_mock_t *m = (ikc_mock_t *)ctx;
+    if (m->network_off) return WR_ERR_HTTP;
+    resp->status_code = 200;
+
+    /* Cover endpoint */
+    if (strstr(req->url, "https://static.reader.qq.com/cover.jpg") != NULL) {
+        on_body(k_valid_jpg, sizeof(k_valid_jpg), cb_ctx);
+        return WR_OK;
+    }
+
+    /* Chapter TAR image archive */
+    if (strstr(req->url, "https://res.weread.qq.com/wrco/ch_imgs.tar") != NULL) {
+        m->tar_dl_calls++;
+        if (m->block_tar_dl) {
+            resp->status_code = 503;
+            return WR_OK;
+        }
+        wr_buf_t tar;
+        wr_buf_init(&tar, NULL, 16384);
+        append_tar_entry(&tar, "tar_fig.jpg", k_valid_jpg, sizeof(k_valid_jpg));
+        uint8_t eof_blk[1024];
+        memset(eof_blk, 0, sizeof(eof_blk));
+        wr_buf_append(&tar, eof_blk, sizeof(eof_blk));
+        on_body(tar.data, tar.len, cb_ctx);
+        wr_buf_free(&tar);
+        return WR_OK;
+    }
+
+    /* Chapter download endpoint */
+    if (strstr(req->url, "/book/chapterdownload") != NULL) {
+        m->chapter_dl_calls++;
+        if (m->block_chapter_dl) return WR_ERR_HTTP;
+
+        /* TXT book (bookType=txt) */
+        if (strstr(req->url, "bookType=txt") != NULL) {
+            const char *txt = (strstr(req->url, "bookId=CB_crlf14") != NULL)
+                            ? "Line1\r\nLine2\r\n"
+                            : "第一段\t文本\r\n第二段📚\xEF\xBF\xBC结尾\r\n";
+            wr_buf_t tar;
+            wr_buf_init(&tar, NULL, 8192);
+            append_tar_entry(&tar, "1.txt", (const uint8_t *)txt, strlen(txt));
+            uint8_t eof_blk[1024];
+            memset(eof_blk, 0, sizeof(eof_blk));
+            wr_buf_append(&tar, eof_blk, sizeof(eof_blk));
+            on_body(tar.data, tar.len, cb_ctx);
+            wr_buf_free(&tar);
+            return WR_OK;
+        }
+
+        /* Encrypted rich EPUB chapter (B_ENC or CB_enc01) vs Clear EPUB chapter (B_CLEAR) */
+        bool encrypted = (strstr(req->url, "bookId=B_ENC") != NULL) ||
+                         (strstr(req->url, "bookId=CB_enc01") != NULL);
+
+        const char *xhtml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            "<html><body>"
+            "<h1>第一章 <img class=\"s-pic\" src=\"../images/in.png\" alt=\"内联图\"/></h1>"
+            "<img src=\"https://res.weread.qq.com/wrepub/tar_fig.jpg\" alt=\"外链\n插图\"/>"
+            "<p>首行&#13;正文<br/>次行📚\xEF\xBF\xBC字"
+            "<img class=\"qqreader-footnote\" alt=\"注一第一行&#13;&#10;\t注一第二行\"/>"
+            "<img src=\"../images/in.png\" alt=\"双图1\"/>"
+            "<img class=\"s-pic\" src=\"../images/in.png\" alt=\"双图2\"/>"
+            "末句<br/></p>"
+            "<h3>小节标题</h3>"
+            "<p>尾段内容</p>"
+            "</body></html>";
+
+        const char *pwd = encrypted ? "zip_secret_99" : NULL;
+        if (encrypted && on_hdr) {
+            char ek[128];
+            make_weread_encryptkey("77001", pwd, ek);
+            on_hdr("encryptkey", ek, cb_ctx);
+        }
+
+        wr_buf_t zip;
+        wr_buf_init(&zip, NULL, 32768);
+        append_zip_entry(&zip, "OEBPS/images/in.png", k_valid_png, sizeof(k_valid_png), false, pwd);
+        append_zip_entry(&zip, "OEBPS/Text/ch1.xhtml",
+                         (const uint8_t *)xhtml, strlen(xhtml), true, pwd);
+        on_body(zip.data, zip.len, cb_ctx);
+        wr_buf_free(&zip);
+        return WR_OK;
+    }
+
+    resp->status_code = 404;
+    return WR_OK;
+}
+
+static bool collect_buf_cb(const uint8_t *data, size_t len, void *ctx) {
+    wr_buf_t *b = (wr_buf_t *)ctx;
+    return wr_buf_append(b, data, len);
+}
+
+/* ============================================================================
+ * 1. Storage Scan & Delete for .ikc and book.ikb
+ * ========================================================================== */
+
+typedef struct {
+    int32_t uids[16];
+    bool    pkg[16];
+    size_t  count;
+} scan_cap_t;
+
+static bool on_scan_uid(int32_t uid, bool is_pkg, uint32_t bytes, void *ctx) {
+    (void)bytes;
+    scan_cap_t *sc = (scan_cap_t *)ctx;
+    if (sc->count < 16u) {
+        sc->uids[sc->count] = uid;
+        sc->pkg[sc->count]  = is_pkg;
+        sc->count++;
+    }
+    return true;
+}
+
+static void test_store_ikc_ikb_inventory_and_cleanup(void) {
+    char root[] = "/tmp/wr_ikc_store_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    ikc_mock_t mock = {0};
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = ikc_mock_http,
+        .now_ms = ikc_mock_now_ms, .random_bytes = ikc_mock_random
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    wr_session_t sess = { .vid = "77001", .access_token = "tok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+
+    wr_book_t epub_b = { .book_id = "B_EP", .version = 1, .format = WR_FORMAT_EPUB, .title = "EP" };
+    wr_book_t txt_b  = { .book_id = "B_TX", .version = 2, .format = WR_FORMAT_TXT,  .title = "TX" };
+
+    char p_ep_ikc[WR_PATH_CAP], p_tx_ikc[WR_PATH_CAP], p_ikb[WR_PATH_CAP];
+    char p_ikb_tmp[WR_PATH_CAP + 8], p_ikb_bak[WR_PATH_CAP + 8];
+    char p_ikc_tmp[WR_PATH_CAP + 8], p_ikc_bak[WR_PATH_CAP + 8];
+    char p_prog[WR_PATH_CAP];
+
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &epub_b, 8, p_ep_ikc, sizeof(p_ep_ikc)), WR_OK);
+    ASSERT_TRUE(strstr(p_ep_ikc, "/chapters/0/8.ikc") != NULL);
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &txt_b, 300, p_tx_ikc, sizeof(p_tx_ikc)), WR_OK);
+    ASSERT_TRUE(strstr(p_tx_ikc, "/chapters/1/300t.ikc") != NULL);
+    ASSERT_EQ_INT(wr_ikb_book_path(c, &txt_b, p_ikb, sizeof(p_ikb)), WR_OK);
+    ASSERT_TRUE(strstr(p_ikb, "/books/B_TX/v2/book.ikb") != NULL);
+
+    snprintf(p_ikb_tmp, sizeof(p_ikb_tmp), "%s.tmp", p_ikb);
+    snprintf(p_ikb_bak, sizeof(p_ikb_bak), "%s.bak", p_ikb);
+    snprintf(p_ikc_tmp, sizeof(p_ikc_tmp), "%s.tmp", p_tx_ikc);
+    snprintf(p_ikc_bak, sizeof(p_ikc_bak), "%s.bak", p_tx_ikc);
+    ASSERT_EQ_INT(wr_store_progress_path(c, txt_b.book_id, txt_b.version, "wrp",
+                                         p_prog, sizeof(p_prog)), WR_OK);
+
+    write_stub_file(p_tx_ikc, "ikc-payload");
+    write_stub_file(p_ikc_tmp, "ignore-tmp");
+    write_stub_file(p_ikc_bak, "ignore-bak");
+    write_stub_file(p_ikb, "ikb-payload");
+    write_stub_file(p_ikb_tmp, "ikb-tmp");
+    write_stub_file(p_ikb_bak, "ikb-bak");
+    write_stub_file(p_prog, "keep-wrp");
+
+    wr_store_book_stats_t stats = {0};
+    scan_cap_t sc = {0};
+    ASSERT_EQ_INT(wr_store_scan_book(c, &txt_b, &stats, on_scan_uid, &sc), WR_OK);
+    ASSERT_TRUE(stats.ikb_ready);
+    ASSERT_EQ_INT(stats.ikc_count, 1);
+    ASSERT_EQ_INT(sc.count, 1);
+    ASSERT_EQ_INT(sc.uids[0], 300);
+    ASSERT_TRUE(sc.pkg[0]);
+
+    ASSERT_EQ_INT(wr_store_delete_book_cache(c, &txt_b), WR_OK);
+    ASSERT_TRUE(!file_exists_reg(p_tx_ikc));
+    ASSERT_TRUE(!file_exists_reg(p_ikb));
+    ASSERT_TRUE(!file_exists_reg(p_ikb_tmp));
+    ASSERT_TRUE(!file_exists_reg(p_ikb_bak));
+    ASSERT_TRUE(file_exists_reg(p_prog));
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
+/* ============================================================================
+ * 2. Rich .wrz -> .ikc Unpack, Element Mapping & Exact External UTF-16 Proof
+ * ========================================================================== */
+
+static void test_wrz_unpack_mapping_and_utf16_equivalence(void) {
+    char root[] = "/tmp/wr_ikc_unpack_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    ikc_mock_t mock = {0};
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = ikc_mock_http,
+        .now_ms = ikc_mock_now_ms, .random_bytes = ikc_mock_random
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    wr_session_t sess = { .vid = "77001", .access_token = "tok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+
+    wr_book_t book = {
+        .book_id = "B_ENC", .title = "加密图文书", .author = "测试作者",
+        .version = 5, .format = WR_FORMAT_EPUB
+    };
+    wr_chapter_t ch = {
+        .chapter_uid = 10, .chapter_idx = 1, .level = 1, .title = "第一章",
+        .tar = "https://res.weread.qq.com/wrco/ch_imgs.tar"
+    };
+
+    /* Online save of encrypted .wrz warms embedded PNG + tar JPEG into cache/img/ */
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &book, &ch), WR_OK);
+    bool is_enc = false;
+    ASSERT_EQ_INT(wr_raw_chapter_is_encrypted(c, &book, 10, &is_enc), WR_OK);
+    ASSERT_TRUE(is_enc);
+
+    /* Plant obsolete .wrc / .wrt / .wrt.bak to verify cleanup upon .ikc commit */
+    char wrz_p[WR_PATH_CAP], ikc_p[WR_PATH_CAP], wrc_p[WR_PATH_CAP], wrt_p[WR_PATH_CAP], wrt_bak[WR_PATH_CAP + 8];
+    ASSERT_EQ_INT(wr_raw_chapter_path(c, &book, 10, wrz_p, sizeof(wrz_p)), WR_OK);
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &book, 10, ikc_p, sizeof(ikc_p)), WR_OK);
+    ASSERT_EQ_INT(wr_offline_path(c, &book, 10, wrc_p, sizeof(wrc_p)), WR_OK);
+    ASSERT_EQ_INT(wr_store_chapter_path(c, &book, 10, "wrt", wrt_p, sizeof(wrt_p)), WR_OK);
+    snprintf(wrt_bak, sizeof(wrt_bak), "%s.bak", wrt_p);
+    write_stub_file(wrc_p, "old-wrc");
+    write_stub_file(wrt_p, "old-wrt");
+    write_stub_file(wrt_bak, "old-wrt-bak");
+
+    /* Disable network completely and unpack .wrz -> .ikc offline */
+    mock.network_off = true;
+    ASSERT_EQ_INT(wr_raw_chapter_unpack_to_ikc(c, &book, 10), WR_OK);
+
+    /* D1 & cleanup verification */
+    ASSERT_TRUE(file_exists_reg(ikc_p));
+    ASSERT_TRUE(file_exists_reg(wrz_p));
+    ASSERT_TRUE(!file_exists_reg(wrc_p));
+    ASSERT_TRUE(!file_exists_reg(wrt_p));
+    ASSERT_TRUE(!file_exists_reg(wrt_bak));
+
+    /* Inspect generated IKC1 container */
+    wr_ikb_stdio_chapter_t sch;
+    ASSERT_EQ_INT(wr_ikb_open_stdio_chapter(c, &book, 10, NULL, &sch), WR_OK);
+    ASSERT_EQ_INT(sch.source, WR_IKC_SRC_IKC);
+    ASSERT_TRUE((sch.reader.hdr.flags & IKC_FLAG_TEXT_VERBATIM) != 0u);
+    ASSERT_TRUE((sch.reader.hdr.flags & IKC_FLAG_HAS_MISSING_IMAGES) == 0u);
+    ASSERT_EQ_INT(sch.reader.hdr.span_count, 2);
+    ASSERT_EQ_INT(sch.reader.hdr.footnote_count, 1);
+    ASSERT_EQ_INT(sch.reader.hdr.image_count, 4);
+    wr_ikb_close_stdio_chapter(&sch);
+
+    /* Verify UTF-16 offset round-trip across EVERY UTF-8 codepoint boundary in raw plain text! */
+    wr_buf_t raw_plain;
+    wr_buf_init(&raw_plain, NULL, 8192);
+    ASSERT_EQ_INT(wr_raw_chapter_read_text(c, &book, 10, collect_buf_cb, &raw_plain), WR_OK);
+    ASSERT_TRUE(raw_plain.len > 0u);
+
+    int32_t total_raw_u16 = -1;
+    ASSERT_TRUE(wr_utf8_to_utf16_offset((const char *)raw_plain.data, raw_plain.len,
+                                        (uint32_t)raw_plain.len, &total_raw_u16));
+    ASSERT_TRUE(total_raw_u16 > 10);
+
+    for (int32_t u = 0; u <= total_raw_u16; ++u) {
+        uint32_t raw_u8 = 0;
+        if (!wr_utf16_to_utf8_offset((const char *)raw_plain.data, raw_plain.len, u, &raw_u8)) {
+            /* Only skipped when u lands inside the surrogate pair of 📚 */
+            continue;
+        }
+        uint32_t ikc_u8 = 0;
+        int32_t  back_u16 = -1;
+        ASSERT_EQ_INT(wr_ikb_chapter_utf16_to_utf8(c, &book, 10, u, &ikc_u8), WR_OK);
+        ASSERT_EQ_INT(wr_ikb_chapter_utf8_to_utf16(c, &book, 10, ikc_u8, &back_u16), WR_OK);
+        ASSERT_EQ_INT(back_u16, u);
+    }
+    wr_buf_free(&raw_plain);
+
+    /* Also verify TXT .wrz -> <uid>t.ikc unpack + exhaustive trailing-\r\n UTF-16 round-trip */
+    mock.network_off = false;
+    wr_book_t txt_book = { .book_id = "CB_txt01", .title = "TXT自传书", .version = 0, .format = WR_FORMAT_TXT };
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &txt_book, &ch), WR_OK);
+    mock.network_off = true;
+    ASSERT_EQ_INT(wr_raw_chapter_unpack_to_ikc(c, &txt_book, 10), WR_OK);
+    ASSERT_EQ_INT(wr_ikb_open_stdio_chapter(c, &txt_book, 10, NULL, &sch), WR_OK);
+    ASSERT_TRUE((sch.reader.hdr.flags & IKC_FLAG_TEXT_VERBATIM) != 0u);
+    ASSERT_EQ_INT(sch.reader.hdr.image_count, 0);
+    uint32_t txt_ikc_u16 = sch.reader.hdr.char_count_utf16;
+    wr_ikb_close_stdio_chapter(&sch);
+
+    wr_buf_t txt_raw;
+    wr_buf_init(&txt_raw, NULL, 1024);
+    ASSERT_EQ_INT(wr_raw_chapter_read_text(c, &txt_book, 10, collect_buf_cb, &txt_raw), WR_OK);
+    int32_t total_txt_u16 = -1;
+    ASSERT_TRUE(wr_utf8_to_utf16_offset((const char *)txt_raw.data, txt_raw.len,
+                                        (uint32_t)txt_raw.len, &total_txt_u16));
+    ASSERT_EQ_INT((int32_t)txt_ikc_u16, total_txt_u16);
+    for (int32_t u = 0; u <= total_txt_u16; ++u) {
+        uint32_t raw_u8 = 0;
+        if (!wr_utf16_to_utf8_offset((const char *)txt_raw.data, txt_raw.len, u, &raw_u8)) {
+            continue;
+        }
+        uint32_t ikc_u8 = 0;
+        int32_t  back_u16 = -1;
+        ASSERT_EQ_INT(wr_ikb_chapter_utf16_to_utf8(c, &txt_book, 10, u, &ikc_u8), WR_OK);
+        ASSERT_EQ_INT(wr_ikb_chapter_utf8_to_utf16(c, &txt_book, 10, ikc_u8, &back_u16), WR_OK);
+        ASSERT_EQ_INT(back_u16, u);
+    }
+    wr_buf_free(&txt_raw);
+
+    /* Exact 14-unit "Line1\r\nLine2\r\n" regression check (offsets 0..14 inclusive) */
+    mock.network_off = false;
+    wr_book_t crlf_book = { .book_id = "CB_crlf14", .title = "CRLF14", .version = 0, .format = WR_FORMAT_TXT };
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &crlf_book, &ch), WR_OK);
+    mock.network_off = true;
+    ASSERT_EQ_INT(wr_raw_chapter_unpack_to_ikc(c, &crlf_book, 10), WR_OK);
+    ASSERT_EQ_INT(wr_ikb_open_stdio_chapter(c, &crlf_book, 10, NULL, &sch), WR_OK);
+    ASSERT_EQ_INT(sch.reader.hdr.char_count_utf16, 14);
+    wr_ikb_close_stdio_chapter(&sch);
+    for (int32_t u = 0; u <= 14; ++u) {
+        uint32_t ikc_u8 = 0;
+        int32_t  back_u16 = -1;
+        ASSERT_EQ_INT(wr_ikb_chapter_utf16_to_utf8(c, &crlf_book, 10, u, &ikc_u8), WR_OK);
+        ASSERT_EQ_INT(wr_ikb_chapter_utf8_to_utf16(c, &crlf_book, 10, ikc_u8, &back_u16), WR_OK);
+        ASSERT_EQ_INT(back_u16, u);
+    }
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
+static void *test_malloc_cb(void *ctx, size_t n) {
+    (void)ctx;
+    return malloc(n == 0u ? 1u : n);
+}
+
+static void test_free_cb(void *ctx, void *p) {
+    (void)ctx;
+    free(p);
+}
+
+static void test_ikc_loaded_view_details(void) {
+    char root[] = "/tmp/wr_ikc_view_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    ikc_mock_t mock = {0};
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = ikc_mock_http,
+        .now_ms = ikc_mock_now_ms, .random_bytes = ikc_mock_random
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    wr_session_t sess = { .vid = "77001", .access_token = "tok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+
+    wr_book_t book = { .book_id = "B_ENC", .version = 5, .format = WR_FORMAT_EPUB };
+    wr_chapter_t ch = {
+        .chapter_uid = 10, .chapter_idx = 1, .level = 1, .title = "第一章",
+        .tar = "https://res.weread.qq.com/wrco/ch_imgs.tar"
+    };
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &book, &ch), WR_OK);
+    mock.network_off = true;
+    ASSERT_EQ_INT(wr_raw_chapter_unpack_to_ikc(c, &book, 10), WR_OK);
+
+    wr_ikb_stdio_chapter_t sch;
+    ASSERT_EQ_INT(wr_ikb_open_stdio_chapter(c, &book, 10, NULL, &sch), WR_OK);
+
+    ikb_alloc_t alloc = { test_malloc_cb, test_free_cb, NULL };
+    void *owner = NULL;
+    ikc_chapter_view_t v;
+    ASSERT_EQ_INT(ikc_load_meta_and_text(&sch.reader, &alloc, &alloc, &owner, &v), IKB_OK);
+
+    /* Verify headings: H1 and H3 */
+    ikb_span_t sp0, sp1;
+    ASSERT_EQ_INT(ikc_view_span(&v, 0, &sp0), IKB_OK);
+    ASSERT_EQ_INT(ikc_view_span(&v, 1, &sp1), IKB_OK);
+    ASSERT_EQ_INT(sp0.kind, IKB_SPAN_HEADING);
+    ASSERT_EQ_INT(sp0.arg, 1);
+    ASSERT_EQ_INT(sp1.kind, IKB_SPAN_HEADING);
+    ASSERT_EQ_INT(sp1.arg, 3);
+
+    /* Verify footnote: zero literal '[注1]' in v.text, U+2028 line break inside StringPool */
+    ikb_footnote_t fn;
+    const char *fn_txt = NULL;
+    ASSERT_EQ_INT(ikc_view_footnote(&v, 0, &fn, &fn_txt), IKB_OK);
+    ASSERT_TRUE(fn.str_len > 0u);
+    /* Must contain U+2028 (\xE2\x80\xA8) and space (from \t) */
+    bool found_lsep = false;
+    for (uint16_t i = 0; i + 2 < fn.str_len; ++i) {
+        if ((uint8_t)fn_txt[i] == 0xE2u &&
+            (uint8_t)fn_txt[i + 1] == 0x80u &&
+            (uint8_t)fn_txt[i + 2] == 0xA8u) {
+            found_lsep = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(found_lsep);
+
+    /* Verify Text contains U+2028 from single <br/> and U+FFFD from pre-existing literal U+FFFC */
+    bool text_has_lsep = false, text_has_ufffd = false;
+    for (uint32_t i = 0; i + 2 < v.text_size; ++i) {
+        const uint8_t *p = (const uint8_t *)v.text + i;
+        if (p[0] == 0xE2u && p[1] == 0x80u && p[2] == 0xA8u) text_has_lsep = true;
+        if (p[0] == 0xEFu && p[1] == 0xBFu && p[2] == 0xBDu) text_has_ufffd = true;
+    }
+    ASSERT_TRUE(text_has_lsep);
+    ASSERT_TRUE(text_has_ufffd);
+
+    /* Verify 4 images: [0]=inline PNG (400x200), [1]=block JPEG (600x300), [2]=block PNG, [3]=inline PNG */
+    ikb_image_info_t im0, im1, im2, im3;
+    const char *alt1 = NULL;
+    ASSERT_EQ_INT(ikc_view_image(&v, 0, &im0, NULL), IKB_OK);
+    ASSERT_EQ_INT(ikc_view_image(&v, 1, &im1, &alt1), IKB_OK);
+    ASSERT_EQ_INT(ikc_view_image(&v, 2, &im2, NULL), IKB_OK);
+    ASSERT_EQ_INT(ikc_view_image(&v, 3, &im3, NULL), IKB_OK);
+
+    ASSERT_EQ_INT(im0.pixel_fmt, IKB_PIX_PNG);
+    ASSERT_EQ_INT(im0.enc_w, 400);
+    ASSERT_EQ_INT(im0.enc_h, 200);
+    ASSERT_TRUE((im0.flags & IKB_IMG_FLAG_IS_INLINE) != 0u);
+
+    ASSERT_EQ_INT(im1.pixel_fmt, IKB_PIX_JPEG);
+    ASSERT_EQ_INT(im1.enc_w, 600);
+    ASSERT_EQ_INT(im1.enc_h, 300);
+    ASSERT_TRUE((im1.flags & IKB_IMG_FLAG_IS_INLINE) == 0u);
+
+    /* Consecutive images at same raw offset -> consecutive U+FFFCs (text_offset differs by +3) */
+    ASSERT_EQ_INT(im3.text_offset, im2.text_offset + 3u);
+    ASSERT_TRUE((im2.flags & IKB_IMG_FLAG_IS_INLINE) == 0u);
+    ASSERT_TRUE((im3.flags & IKB_IMG_FLAG_IS_INLINE) != 0u);
+
+    uint8_t blob[128];
+    ASSERT_EQ_INT(ikc_read_image_blob(&sch.reader, &im1, blob, sizeof(blob)), IKB_OK);
+    ASSERT_TRUE(memcmp(blob, k_valid_jpg, sizeof(k_valid_jpg)) == 0);
+
+    free(owner);
+    wr_ikb_close_stdio_chapter(&sch);
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
+/* ============================================================================
+ * 3. Legacy .wrc -> .ikc Offline Migration (EPUB & TXT)
+ * ========================================================================== */
+
+static void test_legacy_wrc_migration(void) {
+    char root[] = "/tmp/wr_ikc_wrc_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    ikc_mock_t mock = {0};
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = ikc_mock_http,
+        .now_ms = ikc_mock_now_ms, .random_bytes = ikc_mock_random
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    wr_session_t sess = { .vid = "77001", .access_token = "tok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+
+    wr_book_t epub_b = { .book_id = "B_CLEAR", .title = "明文书", .version = 1, .format = WR_FORMAT_EPUB };
+    wr_book_t txt_b  = { .book_id = "B_TX",    .title = "TXT书",  .version = 1, .format = WR_FORMAT_TXT };
+    wr_chapter_t ch  = {
+        .chapter_uid = 5, .chapter_idx = 1, .level = 1, .title = "Ch5",
+        .tar = "https://res.weread.qq.com/wrco/ch_imgs.tar"
+    };
+
+    ASSERT_EQ_INT(wr_offline_save(c, &epub_b, &ch), WR_OK);
+    ASSERT_EQ_INT(wr_offline_save(c, &txt_b, &ch), WR_OK);
+
+    mock.network_off = true;
+
+    /* Non-blocking resolver sees WR_IKC_PENDING_WRC without blocking to migrate */
+    wr_ikc_resolved_t res;
+    ASSERT_EQ_INT(wr_ikb_resolve_chapter(c, &epub_b, 5, &res), WR_OK);
+    ASSERT_EQ_INT(res.source, WR_IKC_PENDING_WRC);
+    ASSERT_TRUE(!wr_ikc_resolved_is_ready(&res));
+
+    /* Background materializer migrates .wrc -> .ikc and removes .wrc */
+    ASSERT_EQ_INT(wr_ikb_materialize_chapter(c, &epub_b, 5, &res), WR_OK);
+    ASSERT_EQ_INT(res.source, WR_IKC_SRC_IKC);
+    ASSERT_TRUE(wr_ikc_resolved_is_ready(&res));
+    ASSERT_EQ_INT(res.image_count, 4);
+
+    char wrc_p[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_offline_path(c, &epub_b, 5, wrc_p, sizeof(wrc_p)), WR_OK);
+    ASSERT_TRUE(!file_exists_reg(wrc_p));
+
+    /* TXT t.wrc migration -> t.ikc */
+    ASSERT_EQ_INT(wr_offline_wrc_to_ikc(c, &txt_b, 5), WR_OK);
+    ASSERT_EQ_INT(wr_ikb_resolve_chapter(c, &txt_b, 5, &res), WR_OK);
+    ASSERT_EQ_INT(res.source, WR_IKC_SRC_IKC);
+    ASSERT_TRUE(res.text_raw_size > 0u);
+    ASSERT_EQ_INT(wr_offline_path(c, &txt_b, 5, wrc_p, sizeof(wrc_p)), WR_OK);
+    ASSERT_TRUE(!file_exists_reg(wrc_p));
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
+/* ============================================================================
+ * 4. Missing-Image Unpack (SOURCE_MISSING) & Zero-Redownload Online Repair
+ * ========================================================================== */
+
+static void test_missing_image_and_online_repair(void) {
+    char root[] = "/tmp/wr_ikc_repair_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    ikc_mock_t mock = { .block_tar_dl = true };
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = ikc_mock_http,
+        .now_ms = ikc_mock_now_ms, .random_bytes = ikc_mock_random
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    wr_session_t sess = { .vid = "77001", .access_token = "tok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+
+    wr_book_t book = { .book_id = "B_ENC", .version = 5, .format = WR_FORMAT_EPUB };
+    wr_chapter_t ch = {
+        .chapter_uid = 22, .chapter_idx = 2, .level = 1, .title = "缺图章",
+        .tar = "https://res.weread.qq.com/wrco/ch_imgs.tar"
+    };
+
+    /* Save .wrz while TAR endpoint returns 503 -> tar_fig.jpg is missing from cache/img/ */
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &book, &ch), WR_OK);
+    ASSERT_EQ_INT(mock.chapter_dl_calls, 1);
+
+    mock.network_off = true;
+    ASSERT_EQ_INT(wr_raw_chapter_unpack_to_ikc(c, &book, 22), WR_OK);
+
+    wr_ikc_resolved_t res;
+    ASSERT_EQ_INT(wr_ikb_resolve_chapter(c, &book, 22, &res), WR_OK);
+    ASSERT_EQ_INT(res.source, WR_IKC_SRC_IKC);
+    ASSERT_TRUE((res.ikc_flags & IKC_FLAG_HAS_MISSING_IMAGES) != 0u);
+
+    /* Inspect missing image entry: pixel_fmt == NONE, SOURCE_MISSING set, alt preserved */
+    wr_ikb_stdio_chapter_t sch;
+    ASSERT_EQ_INT(wr_ikb_open_resolved_stdio(&res, NULL, &sch), WR_OK);
+    ikb_alloc_t alloc = { test_malloc_cb, test_free_cb, NULL };
+    void *owner = NULL;
+    ikc_chapter_view_t v;
+    ASSERT_EQ_INT(ikc_load_meta_and_text(&sch.reader, &alloc, &alloc, &owner, &v), IKB_OK);
+    ikb_image_info_t im1;
+    const char *alt1 = NULL;
+    ASSERT_EQ_INT(ikc_view_image(&v, 1, &im1, &alt1), IKB_OK);
+    ASSERT_EQ_INT(im1.pixel_fmt, IKB_PIX_NONE);
+    ASSERT_TRUE((im1.flags & IKB_IMG_FLAG_SOURCE_MISSING) != 0u);
+    ASSERT_TRUE(im1.alt_len > 0u);
+    free(owner);
+    wr_ikb_close_stdio_chapter(&sch);
+
+    /* Reconnect network ONLY for TAR (block /book/chapterdownload!) and repair */
+    mock.network_off      = false;
+    mock.block_tar_dl     = false;
+    mock.block_chapter_dl = true;
+    ASSERT_EQ_INT(wr_ikc_repair_missing_images(c, &book, &ch), WR_OK);
+    ASSERT_EQ_INT(mock.chapter_dl_calls, 1); /* local .wrz reused without chapter re-download! */
+
+    ASSERT_EQ_INT(wr_ikb_resolve_chapter(c, &book, 22, &res), WR_OK);
+    ASSERT_TRUE((res.ikc_flags & IKC_FLAG_HAS_MISSING_IMAGES) == 0u);
+
+    /* Second repair call is a fast no-op even when network is off */
+    mock.network_off = true;
+    ASSERT_EQ_INT(wr_ikc_repair_missing_images(c, &book, &ch), WR_OK);
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
+/* ============================================================================
+ * 5. Book Merge, Export Policy D3, Non-Blocking Resolver & Corrupt Detection
+ * ========================================================================== */
+
+static void test_merge_export_d3_and_resolver(void) {
+    char root[] = "/tmp/wr_ikc_merge_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    ikc_mock_t mock = {0};
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = ikc_mock_http,
+        .now_ms = ikc_mock_now_ms, .random_bytes = ikc_mock_random
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    wr_session_t sess = { .vid = "77001", .access_token = "tok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+
+    /* 1. Encrypted commercial book: internal book.ikb merge succeeds, external export fails (D3) */
+    wr_book_t enc_b = {
+        .book_id = "B_ENC", .title = "三体", .author = "刘慈欣",
+        .cover = "https://static.reader.qq.com/cover.jpg",
+        .version = 3, .format = WR_FORMAT_EPUB
+    };
+    char ckey[WR_IMAGE_KEY_LEN];
+    ASSERT_EQ_INT(wr_book_cover(c, &enc_b, ckey), WR_OK);
+
+    wr_chapter_t chs[3] = {
+        { .chapter_uid = 10, .chapter_idx = 1, .level = 1, .title = "第一部",
+          .tar = "https://res.weread.qq.com/wrco/ch_imgs.tar" },
+        { .chapter_uid = 20, .chapter_idx = 2, .level = 2, .title = "第二章",
+          .tar = "https://res.weread.qq.com/wrco/ch_imgs.tar" },
+        { .chapter_uid = 30, .chapter_idx = 3, .level = 4, .paid = true, .title = "未购章" }
+    };
+    ASSERT_EQ_INT(wr_store_save_catalog(c, &enc_b, chs, 3), WR_OK);
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &enc_b, &chs[0]), WR_OK);
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &enc_b, &chs[1]), WR_OK);
+
+    mock.network_off = true;
+    /* Unpack ch 10 ahead of time; leave ch 20 as .wrz (auto-unpacked by merge); ch 30 missing */
+    ASSERT_EQ_INT(wr_raw_chapter_unpack_to_ikc(c, &enc_b, 10), WR_OK);
+    ASSERT_EQ_INT(wr_book_merge_to_ikb(c, &enc_b, NULL), WR_OK);
+
+    char export_enc[WR_PATH_CAP];
+    snprintf(export_enc, sizeof(export_enc), "%s/exported_enc.ikb", root);
+    ASSERT_EQ_INT(wr_book_export_ikb(c, &enc_b, export_enc, NULL), WR_ERR_CRYPTO);
+    ASSERT_TRUE(!file_exists_reg(export_enc));
+
+    /* Remove standalone 10.ikc -> resolver hits WR_IKC_SRC_BOOK_IKB slice inside book.ikb! */
+    char ikc10[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &enc_b, 10, ikc10, sizeof(ikc10)), WR_OK);
+    ASSERT_EQ_INT(remove(ikc10), 0);
+
+    wr_ikc_resolved_t res;
+    ASSERT_EQ_INT(wr_ikb_resolve_chapter(c, &enc_b, 10, &res), WR_OK);
+    ASSERT_EQ_INT(res.source, WR_IKC_SRC_BOOK_IKB);
+    ASSERT_TRUE(res.base_offset >= IKB_HEADER_SIZE);
+
+    /* Missing placeholder uid 30 in book.ikb falls through to WR_IKC_MISSING */
+    ASSERT_EQ_INT(wr_ikb_resolve_chapter(c, &enc_b, 30, &res), WR_OK);
+    ASSERT_EQ_INT(res.source, WR_IKC_MISSING);
+
+    /* Offset conversion works transparently against the embedded book.ikb slice! */
+    uint32_t u8_off = 0;
+    int32_t u16_off = -1;
+    ASSERT_EQ_INT(wr_ikb_chapter_utf16_to_utf8(c, &enc_b, 10, 5, &u8_off), WR_OK);
+    ASSERT_EQ_INT(wr_ikb_chapter_utf8_to_utf16(c, &enc_b, 10, u8_off, &u16_off), WR_OK);
+    ASSERT_EQ_INT(u16_off, 5);
+
+    /* Incremental re-merge preserves uid 10 from existing book.ikb even without standalone 10.ikc! */
+    char wrz10[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_raw_chapter_path(c, &enc_b, 10, wrz10, sizeof(wrz10)), WR_OK);
+    ASSERT_EQ_INT(remove(wrz10), 0);
+    ASSERT_EQ_INT(wr_book_merge_to_ikb(c, &enc_b, NULL), WR_OK);
+    ASSERT_EQ_INT(wr_ikb_resolve_chapter(c, &enc_b, 10, &res), WR_OK);
+    ASSERT_EQ_INT(res.source, WR_IKC_SRC_BOOK_IKB);
+
+    /* Corrupt standalone 20.ikc -> resolver reports WR_ERR_ARCHIVE (never WR_IKC_MISSING!) */
+    char ikc20[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &enc_b, 20, ikc20, sizeof(ikc20)), WR_OK);
+    write_stub_file(ikc20, "damaged-ikc");
+    ASSERT_EQ_INT(wr_ikb_resolve_chapter(c, &enc_b, 20, &res), WR_ERR_ARCHIVE);
+
+    /* 2. Clear unencrypted book & CB_* user-uploaded book: export succeeds (D3) */
+    mock.network_off = false;
+    wr_book_t clear_b = { .book_id = "B_CLEAR", .title = "公开书", .version = 1, .format = WR_FORMAT_EPUB };
+    ASSERT_EQ_INT(wr_store_save_catalog(c, &clear_b, chs, 1), WR_OK);
+    /* Before any chapter is cached, non-CB_* export fails with WR_ERR_CRYPTO */
+    char export_clear[WR_PATH_CAP];
+    snprintf(export_clear, sizeof(export_clear), "%s/exported_clear.ikb", root);
+    ASSERT_EQ_INT(wr_book_export_ikb(c, &clear_b, export_clear, NULL), WR_ERR_CRYPTO);
+
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &clear_b, &chs[0]), WR_OK);
+    mock.network_off = true;
+    ASSERT_EQ_INT(wr_book_export_ikb(c, &clear_b, export_clear, NULL), WR_OK);
+    ASSERT_TRUE(file_exists_reg(export_clear));
+
+    mock.network_off = false;
+    wr_book_t cb_b = { .book_id = "CB_enc01", .title = "用户自传书", .version = 0, .format = WR_FORMAT_EPUB };
+    ASSERT_EQ_INT(wr_store_save_catalog(c, &cb_b, chs, 1), WR_OK);
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &cb_b, &chs[0]), WR_OK);
+    mock.network_off = true;
+    char export_cb[WR_PATH_CAP];
+    snprintf(export_cb, sizeof(export_cb), "%s/exported_cb.ikb", root);
+    ASSERT_EQ_INT(wr_book_export_ikb(c, &cb_b, export_cb, NULL), WR_OK);
+    ASSERT_TRUE(file_exists_reg(export_cb));
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
+/* ============================================================================
+ * 6. Scoped Startup Atomic Crash Recovery (design.md §6.3)
+ * ========================================================================== */
+
+static void test_scoped_atomic_recovery(void) {
+    char root[] = "/tmp/wr_ikc_recover_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    ikc_mock_t mock = {0};
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = ikc_mock_http,
+        .now_ms = ikc_mock_now_ms, .random_bytes = ikc_mock_random
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    wr_session_t sess = { .vid = "77001", .access_token = "tok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+
+    /* Generate a real valid .ikc and real valid .ikb to use as .tmp / .bak fixtures */
+    wr_book_t book = { .book_id = "B_CLEAR", .title = "恢复测试", .version = 1, .format = WR_FORMAT_EPUB };
+    wr_chapter_t ch = {
+        .chapter_uid = 1, .chapter_idx = 1, .level = 1, .title = "一",
+        .tar = "https://res.weread.qq.com/wrco/ch_imgs.tar"
+    };
+    ASSERT_EQ_INT(wr_store_save_catalog(c, &book, &ch, 1), WR_OK);
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &book, &ch), WR_OK);
+    ASSERT_EQ_INT(wr_raw_chapter_unpack_to_ikc(c, &book, 1), WR_OK);
+    ASSERT_EQ_INT(wr_book_merge_to_ikb(c, &book, NULL), WR_OK);
+
+    char ikc1[WR_PATH_CAP], ikb_p[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &book, 1, ikc1, sizeof(ikc1)), WR_OK);
+    ASSERT_EQ_INT(wr_ikb_book_path(c, &book, ikb_p, sizeof(ikb_p)), WR_OK);
+
+    /* Case 1: valid book.ikb.tmp with missing book.ikb -> should publish */
+    char ikb_tmp[WR_PATH_CAP + 8];
+    snprintf(ikb_tmp, sizeof(ikb_tmp), "%s.tmp", ikb_p);
+    ASSERT_EQ_INT(rename(ikb_p, ikb_tmp), 0);
+
+    /* Case 2: orphan 1.ikc.bak with missing 1.ikc -> should roll back to 1.ikc */
+    char ikc1_bak[WR_PATH_CAP + 8];
+    snprintf(ikc1_bak, sizeof(ikc1_bak), "%s.bak", ikc1);
+    ASSERT_EQ_INT(rename(ikc1, ikc1_bak), 0);
+
+    /* Case 3: stale 2.ikc.bak alongside existing 2.ikc -> should delete 2.ikc.bak */
+    char ikc2[WR_PATH_CAP], ikc2_bak[WR_PATH_CAP + 8];
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &book, 2, ikc2, sizeof(ikc2)), WR_OK);
+    snprintf(ikc2_bak, sizeof(ikc2_bak), "%s.bak", ikc2);
+    write_stub_file(ikc2, "existing-2");
+    write_stub_file(ikc2_bak, "stale-2-bak");
+
+    /* Case 4: torn/corrupt 3.ikc.tmp with missing 3.ikc -> should remove 3.ikc.tmp */
+    char ikc3[WR_PATH_CAP], ikc3_tmp[WR_PATH_CAP + 8];
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &book, 3, ikc3, sizeof(ikc3)), WR_OK);
+    snprintf(ikc3_tmp, sizeof(ikc3_tmp), "%s.tmp", ikc3);
+    write_stub_file(ikc3_tmp, "IKC1-torn-garbage");
+
+    /* Case 5: Non-InkBook .bak and .tmp files MUST NOT be touched! */
+    char wrp_bak[WR_PATH_CAP], wrq_bak[WR_PATH_CAP], wrt_bak[WR_PATH_CAP];
+    char shelf_bak[WR_PATH_CAP + 8], other_tmp[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_store_progress_path(c, "B_CLEAR", 1, "wrp.bak", wrp_bak, sizeof(wrp_bak)), WR_OK);
+    ASSERT_EQ_INT(wr_store_progress_path(c, "B_CLEAR", 1, "wrq.bak", wrq_bak, sizeof(wrq_bak)), WR_OK);
+    ASSERT_EQ_INT(wr_store_chapter_path(c, &book, 9, "wrt.bak", wrt_bak, sizeof(wrt_bak)), WR_OK);
+    ASSERT_EQ_INT(wr_store_shelf_path(c, shelf_bak, sizeof(shelf_bak) - 5u), WR_OK);
+    strcat(shelf_bak, ".bak");
+    snprintf(other_tmp, sizeof(other_tmp), "%s/custom.dat.tmp", root);
+
+    write_stub_file(wrp_bak, "KEEP-WRP-BAK");
+    write_stub_file(wrq_bak, "KEEP-WRQ-BAK");
+    write_stub_file(wrt_bak, "KEEP-WRT-BAK");
+    write_stub_file(shelf_bak, "KEEP-SHELF-BAK");
+    write_stub_file(other_tmp, "KEEP-OTHER-TMP");
+
+    wr_ikb_recover_stats_t stats = {0};
+    ASSERT_EQ_INT(wr_ikb_recover_atomic_files_ex(root, &stats), WR_OK);
+    ASSERT_EQ_INT(stats.bak_rolled_back, 1);
+    ASSERT_EQ_INT(stats.bak_cleaned, 1);
+    ASSERT_EQ_INT(stats.tmp_published, 1);
+    ASSERT_EQ_INT(stats.tmp_removed, 1);
+
+    /* Verify InkBook artifacts recovered */
+    ASSERT_TRUE(file_exists_reg(ikb_p) && !file_exists_reg(ikb_tmp));
+    ASSERT_TRUE(file_exists_reg(ikc1) && !file_exists_reg(ikc1_bak));
+    ASSERT_TRUE(file_equals_str(ikc2, "existing-2") && !file_exists_reg(ikc2_bak));
+    ASSERT_TRUE(!file_exists_reg(ikc3) && !file_exists_reg(ikc3_tmp));
+
+    /* Verify ALL non-InkBook .bak / .tmp files are 100% untouched */
+    ASSERT_TRUE(file_equals_str(wrp_bak, "KEEP-WRP-BAK"));
+    ASSERT_TRUE(file_equals_str(wrq_bak, "KEEP-WRQ-BAK"));
+    ASSERT_TRUE(file_equals_str(wrt_bak, "KEEP-WRT-BAK"));
+    ASSERT_TRUE(file_equals_str(shelf_bak, "KEEP-SHELF-BAK"));
+    ASSERT_TRUE(file_equals_str(other_tmp, "KEEP-OTHER-TMP"));
+
+    /* Round 2: corrupt base + valid .tmp, corrupt base + corrupt .tmp + valid .bak,
+     * missing base + valid .tmp + valid .bak, and valid base + valid .bak! */
+    char ikc4[WR_PATH_CAP], ikc4_tmp[WR_PATH_CAP + 8];
+    char ikc5[WR_PATH_CAP], ikc5_tmp[WR_PATH_CAP + 8], ikc5_bak[WR_PATH_CAP + 8];
+    char ikc6[WR_PATH_CAP], ikc6_tmp[WR_PATH_CAP + 8], ikc6_bak[WR_PATH_CAP + 8];
+    char ikc7[WR_PATH_CAP], ikc7_bak[WR_PATH_CAP + 8];
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &book, 4, ikc4, sizeof(ikc4)), WR_OK);
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &book, 5, ikc5, sizeof(ikc5)), WR_OK);
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &book, 6, ikc6, sizeof(ikc6)), WR_OK);
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &book, 7, ikc7, sizeof(ikc7)), WR_OK);
+    snprintf(ikc4_tmp, sizeof(ikc4_tmp), "%s.tmp", ikc4);
+    snprintf(ikc5_tmp, sizeof(ikc5_tmp), "%s.tmp", ikc5);
+    snprintf(ikc5_bak, sizeof(ikc5_bak), "%s.bak", ikc5);
+    snprintf(ikc6_tmp, sizeof(ikc6_tmp), "%s.tmp", ikc6);
+    snprintf(ikc6_bak, sizeof(ikc6_bak), "%s.bak", ikc6);
+    snprintf(ikc7_bak, sizeof(ikc7_bak), "%s.bak", ikc7);
+
+    /* 4: corrupt base + valid .tmp -> replaces corrupt base with valid .tmp */
+    write_stub_file(ikc4, "corrupt-base-4");
+    ASSERT_TRUE(copy_file_exact(ikc1, ikc4_tmp));
+
+    /* 5: corrupt base + corrupt .tmp + valid .bak -> removes .tmp and rolls back valid .bak */
+    write_stub_file(ikc5, "corrupt-base-5");
+    write_stub_file(ikc5_tmp, "corrupt-tmp-5");
+    ASSERT_TRUE(copy_file_exact(ikc1, ikc5_bak));
+
+    /* 6: missing base + valid .tmp + valid .bak -> publishes valid .tmp and cleans .bak */
+    ASSERT_TRUE(copy_file_exact(ikc1, ikc6_tmp));
+    ASSERT_TRUE(copy_file_exact(ikc1, ikc6_bak));
+
+    /* 7: valid base + valid .bak -> keeps valid base and cleans .bak */
+    ASSERT_TRUE(copy_file_exact(ikc1, ikc7));
+    ASSERT_TRUE(copy_file_exact(ikc1, ikc7_bak));
+
+    memset(&stats, 0, sizeof(stats));
+    ASSERT_EQ_INT(wr_ikb_recover_atomic_files_ex(root, &stats), WR_OK);
+    ASSERT_EQ_INT(stats.tmp_published, 2); /* ikc4_tmp + ikc6_tmp */
+    ASSERT_EQ_INT(stats.tmp_removed, 1);   /* ikc5_tmp */
+    ASSERT_EQ_INT(stats.bak_rolled_back, 1); /* ikc5_bak */
+    ASSERT_EQ_INT(stats.bak_cleaned, 2);   /* ikc6_bak + ikc7_bak */
+
+    ASSERT_TRUE(file_exists_reg(ikc4) && !file_exists_reg(ikc4_tmp));
+    ASSERT_TRUE(file_exists_reg(ikc5) && !file_exists_reg(ikc5_tmp) && !file_exists_reg(ikc5_bak));
+    ASSERT_TRUE(file_exists_reg(ikc6) && !file_exists_reg(ikc6_tmp) && !file_exists_reg(ikc6_bak));
+    ASSERT_TRUE(file_exists_reg(ikc7) && !file_exists_reg(ikc7_bak));
+    ASSERT_TRUE(!file_equals_str(ikc4, "corrupt-base-4"));
+    ASSERT_TRUE(!file_equals_str(ikc5, "corrupt-base-5"));
+
+    /* Non-InkBook .bak / .tmp files STILL untouched */
+    ASSERT_TRUE(file_equals_str(wrp_bak, "KEEP-WRP-BAK"));
+    ASSERT_TRUE(file_equals_str(wrq_bak, "KEEP-WRQ-BAK"));
+    ASSERT_TRUE(file_equals_str(wrt_bak, "KEEP-WRT-BAK"));
+    ASSERT_TRUE(file_equals_str(shelf_bak, "KEEP-SHELF-BAK"));
+    ASSERT_TRUE(file_equals_str(other_tmp, "KEEP-OTHER-TMP"));
+
+    /* Idempotent subsequent run */
+    ASSERT_EQ_INT(wr_ikb_recover_atomic_files(root), WR_OK);
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
+/* ============================================================================
+ * 7. Decision D3 Fail-Closed Commercial Export Bypass Regression Suite
+ * ========================================================================== */
+
+static void test_d3_export_bypass_variants(void) {
+    char root[] = "/tmp/wr_ikc_d3_bypass_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    ikc_mock_t mock = {0};
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = ikc_mock_http,
+        .now_ms = ikc_mock_now_ms, .random_bytes = ikc_mock_random
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    wr_session_t sess = { .vid = "77001", .access_token = "tok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+
+    wr_book_t enc_b = {
+        .book_id = "B_ENC", .title = "商业加密书", .author = "作者",
+        .version = 1, .format = WR_FORMAT_EPUB
+    };
+    wr_chapter_t ch = {
+        .chapter_uid = 10, .chapter_idx = 1, .level = 1, .title = "第一章",
+        .tar = "https://res.weread.qq.com/wrco/ch_imgs.tar"
+    };
+    ASSERT_EQ_INT(wr_store_save_catalog(c, &enc_b, &ch, 1), WR_OK);
+
+    char wrz_p[WR_PATH_CAP], ikc_p[WR_PATH_CAP], wrc_p[WR_PATH_CAP], ikb_p[WR_PATH_CAP];
+    char dst_a[WR_PATH_CAP], dst_b[WR_PATH_CAP], dst_c[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_raw_chapter_path(c, &enc_b, 10, wrz_p, sizeof(wrz_p)), WR_OK);
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &enc_b, 10, ikc_p, sizeof(ikc_p)), WR_OK);
+    ASSERT_EQ_INT(wr_offline_path(c, &enc_b, 10, wrc_p, sizeof(wrc_p)), WR_OK);
+    ASSERT_EQ_INT(wr_ikb_book_path(c, &enc_b, ikb_p, sizeof(ikb_p)), WR_OK);
+    snprintf(dst_a, sizeof(dst_a), "%s/bypass_a.ikb", root);
+    snprintf(dst_b, sizeof(dst_b), "%s/bypass_b.ikb", root);
+    snprintf(dst_c, sizeof(dst_c), "%s/bypass_c.ikb", root);
+
+    /* Variant A: unpack encrypted .wrz -> .ikc, delete .wrz -> export MUST fail WR_ERR_CRYPTO */
+    mock.network_off = false;
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &enc_b, &ch), WR_OK);
+    mock.network_off = true;
+    ASSERT_EQ_INT(wr_raw_chapter_unpack_to_ikc(c, &enc_b, 10), WR_OK);
+    ASSERT_EQ_INT(remove(wrz_p), 0);
+    ASSERT_TRUE(file_exists_reg(ikc_p) && !file_exists_reg(wrz_p));
+    ASSERT_EQ_INT(wr_book_export_ikb(c, &enc_b, dst_a, NULL), WR_ERR_CRYPTO);
+    ASSERT_TRUE(!file_exists_reg(dst_a));
+
+    /* Variant B: merge encrypted book to internal book.ikb, delete .wrz & .ikc -> WR_ERR_CRYPTO */
+    ASSERT_EQ_INT(wr_book_merge_to_ikb(c, &enc_b, NULL), WR_OK);
+    ASSERT_EQ_INT(remove(ikc_p), 0);
+    ASSERT_TRUE(file_exists_reg(ikb_p) && !file_exists_reg(ikc_p) && !file_exists_reg(wrz_p));
+    ASSERT_EQ_INT(wr_book_export_ikb(c, &enc_b, dst_b, NULL), WR_ERR_CRYPTO);
+    ASSERT_TRUE(!file_exists_reg(dst_b));
+    ASSERT_EQ_INT(remove(ikb_p), 0);
+
+    /* Variant C: unpack encrypted .wrz -> .wrc, delete .wrz -> WR_ERR_CRYPTO */
+    mock.network_off = false;
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &enc_b, &ch), WR_OK);
+    mock.network_off = true;
+    ASSERT_EQ_INT(wr_raw_chapter_unpack_to_wrc(c, &enc_b, 10), WR_OK);
+    ASSERT_EQ_INT(remove(wrz_p), 0);
+    ASSERT_TRUE(file_exists_reg(wrc_p) && !file_exists_reg(wrz_p));
+    ASSERT_EQ_INT(wr_book_export_ikb(c, &enc_b, dst_c, NULL), WR_ERR_CRYPTO);
+    ASSERT_TRUE(!file_exists_reg(dst_c));
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
+/* ============================================================================
+ * 8. Legacy <vdir>/book.epub Lookup (§2.2 Step 3), Migration & Clear Export
+ * ========================================================================== */
+
+static void test_legacy_epub_lookup_migration_and_export(void) {
+    char root[] = "/tmp/wr_ikc_epub_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    ikc_mock_t mock = {0};
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = ikc_mock_http,
+        .now_ms = ikc_mock_now_ms, .random_bytes = ikc_mock_random
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    wr_session_t sess = { .vid = "77001", .access_token = "tok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+
+    wr_book_t clear_b = {
+        .book_id = "B_CLEAR", .title = "传统EPUB归档书", .author = "明文作者",
+        .cover = "https://static.reader.qq.com/cover.jpg",
+        .version = 2, .format = WR_FORMAT_EPUB
+    };
+    wr_chapter_t chs[2] = {
+        { .chapter_uid = 11, .chapter_idx = 1, .level = 1, .title = "第一章",
+          .tar = "https://res.weread.qq.com/wrco/ch_imgs.tar" },
+        { .chapter_uid = 12, .chapter_idx = 2, .level = 1, .title = "第二章",
+          .tar = "https://res.weread.qq.com/wrco/ch_imgs.tar" }
+    };
+    ASSERT_EQ_INT(wr_store_save_catalog(c, &clear_b, chs, 2), WR_OK);
+
+    wr_epub_writer_t *ew = NULL;
+    ASSERT_EQ_INT(wr_epub_begin(c, &clear_b, 2, &ew), WR_OK);
+    ASSERT_EQ_INT(wr_epub_add(ew, &chs[0]), WR_OK);
+    ASSERT_EQ_INT(wr_epub_add(ew, &chs[1]), WR_OK);
+    ASSERT_EQ_INT(wr_epub_finish(ew), WR_OK);
+
+    mock.network_off = true;
+
+    char epub_p[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_epub_path(c, &clear_b, epub_p, sizeof(epub_p)), WR_OK);
+    ASSERT_TRUE(file_exists_reg(epub_p));
+
+    /* Non-blocking resolver reports WR_IKC_PENDING_EPUB for present UIDs,
+     * and falls through to WR_IKC_MISSING for absent UID 999 */
+    wr_ikc_resolved_t res;
+    ASSERT_EQ_INT(wr_ikb_resolve_chapter(c, &clear_b, 11, &res), WR_OK);
+    ASSERT_EQ_INT(res.source, WR_IKC_PENDING_EPUB);
+    ASSERT_TRUE(!wr_ikc_resolved_is_ready(&res));
+    ASSERT_EQ_STR(res.path, epub_p);
+
+    ASSERT_EQ_INT(wr_ikb_resolve_chapter(c, &clear_b, 999, &res), WR_OK);
+    ASSERT_EQ_INT(res.source, WR_IKC_MISSING);
+
+    /* Materializer extracts uid 11 -> 11.ikc while preserving book.epub for uid 12 */
+    ASSERT_EQ_INT(wr_ikb_materialize_chapter(c, &clear_b, 11, &res), WR_OK);
+    ASSERT_EQ_INT(res.source, WR_IKC_SRC_IKC);
+    ASSERT_TRUE(wr_ikc_resolved_is_ready(&res));
+    ASSERT_EQ_INT(res.image_count, 4);
+    ASSERT_TRUE((res.ikc_flags & IKC_FLAG_HAS_MISSING_IMAGES) == 0u);
+    ASSERT_TRUE(file_exists_reg(epub_p));
+
+    /* Clear legacy book.epub provides positive unencrypted provenance for wr_book_export_ikb */
+    char export_p[WR_PATH_CAP];
+    snprintf(export_p, sizeof(export_p), "%s/from_legacy_epub.ikb", root);
+    ASSERT_EQ_INT(wr_book_export_ikb(c, &clear_b, export_p, NULL), WR_OK);
+    ASSERT_TRUE(file_exists_reg(export_p));
+
+    /* Corrupt book.epub reports WR_ERR_ARCHIVE when probing unmaterialized UID */
+    char ikc12[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_ikc_chapter_path(c, &clear_b, 12, ikc12, sizeof(ikc12)), WR_OK);
+    ASSERT_EQ_INT(remove(ikc12), 0);
+    write_stub_file(epub_p, "corrupted-legacy-book-epub");
+    ASSERT_EQ_INT(wr_ikb_resolve_chapter(c, &clear_b, 12, &res), WR_ERR_ARCHIVE);
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
+int main(void) {
+    RUN_TEST(test_store_ikc_ikb_inventory_and_cleanup);
+    RUN_TEST(test_wrz_unpack_mapping_and_utf16_equivalence);
+    RUN_TEST(test_ikc_loaded_view_details);
+    RUN_TEST(test_legacy_wrc_migration);
+    RUN_TEST(test_missing_image_and_online_repair);
+    RUN_TEST(test_merge_export_d3_and_resolver);
+    RUN_TEST(test_scoped_atomic_recovery);
+    RUN_TEST(test_d3_export_bypass_variants);
+    RUN_TEST(test_legacy_epub_lookup_migration_and_export);
+
+    printf("\nSummary: %d/%d ikc/ikb tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
+    return (g_tests_failed == 0) ? 0 : 1;
+}
