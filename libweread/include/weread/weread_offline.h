@@ -17,6 +17,11 @@ wr_err_t wr_offline_path(wr_client_t *client, const wr_book_t *book, int32_t uid
 wr_err_t wr_offline_save(wr_client_t *client, const wr_book_t *book, const wr_chapter_t *chapter);
 wr_err_t wr_offline_stat(wr_client_t *client, const wr_book_t *book, int32_t uid,
                           uint32_t *bytes, uint32_t *crc32);
+/* Verify all ZIP32 STORE members in a WRC or a complete EPUB (uid = -1).
+ * Discard the provisional UID list on failure. No network or extraction. */
+typedef bool (*wr_verified_uid_cb)(int32_t uid, void *ctx);
+wr_err_t wr_offline_verify_archive(wr_client_t *client, const wr_book_t *book, int32_t uid,
+                                   wr_verified_uid_cb cb, void *ctx);
 wr_err_t wr_offline_read_chapter(wr_client_t *client, const wr_book_t *book, int32_t uid,
                                   const wr_reader_t *reader, wr_element_cb on_element);
 wr_err_t wr_offline_read_image(wr_client_t *client, const wr_book_t *book, int32_t uid,

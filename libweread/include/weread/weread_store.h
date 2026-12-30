@@ -76,7 +76,9 @@ typedef struct {
 
 typedef bool (*wr_uid_cb)(int32_t uid, bool is_wrc, uint32_t bytes, void *ctx);
 
-/* Scan a single book's v<version> folder (book.epub + bucketed chapters). */
+/* Physical inventory only. The callback includes zero-byte chapter files
+ * for damage detection. Its second argument is true for WRC and WRZ.
+ * Check archive/receipt integrity before treating a UID as complete. */
 wr_err_t wr_store_scan_book(wr_client_t *client, const wr_book_t *book,
                             wr_store_book_stats_t *stats, wr_uid_cb cb, void *ctx);
 
@@ -88,7 +90,8 @@ wr_err_t wr_store_list_books(wr_client_t *client, wr_book_cb cb, void *ctx);
 
 /* One-time idempotent migration from flat <account>/ layout to v2 layout:
  * preserves shelf.jsonl, migrates pos-*.wrp/.wrq -> progress/ and toc-*.jsonl -> books/,
- * writes meta.json, purges legacy flat caches (.wrc/.wrt/.epub/.img/cov-*), writes .layout_v2. */
+ * Unknown files and unmatched progress are retained. The marker is committed
+ * only after all mappings succeed. Restore the shelf and retry on failure. */
 wr_err_t wr_store_migrate_v2(wr_client_t *client);
 
 #ifdef __cplusplus

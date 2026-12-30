@@ -1159,6 +1159,13 @@ static bool no_note(const wr_element_t *e, void *ctx) {
     return e->type != WR_ELEMENT_FOOTNOTE;
 }
 
+static bool collect_verified(int32_t uid, void *ctx) {
+    unsigned *seen = ctx;
+    if (!seen || uid < 0 || uid >= 32) return false;
+    *seen |= 1u << uid;
+    return true;
+}
+
 static void test_epub_file(void) {
     mock_ctx_t mock = {0};
     wr_hal_t hal = {.ctx=&mock, .http_request=mock_http, .now_ms=mock_now_ms, .random_bytes=mock_random};
@@ -1176,6 +1183,10 @@ static void test_epub_file(void) {
     ch.chapter_uid = 4;
     ASSERT_EQ_INT(wr_epub_add(w, &ch), WR_OK);
     ASSERT_EQ_INT(wr_epub_finish(w), WR_OK);
+    unsigned seen = 0;
+    ASSERT_EQ_INT(wr_offline_verify_archive(c, &b, -1, collect_verified, &seen), WR_OK);
+    ASSERT_EQ_INT(seen, (1u << 4) | (1u << 7));
+    ASSERT_EQ_INT(wr_offline_verify_archive(c, &b, -1, collect_verified, NULL), WR_ERR_ABORTED);
     chapters_cap_t list = {0};
     ASSERT_EQ_INT(wr_epub_catalog(c, &b, cap_chapter, &list), WR_OK);
     ASSERT_EQ_INT(list.count, 2);
@@ -1511,6 +1522,11 @@ static void test_store_v2(void) {
     ASSERT_EQ_INT(stats.wrc_count, 1);
     ASSERT_EQ_INT(stats.wrt_count, 2); /* 520.wrt (deduped from .bak) + 521.wrt.bak */
     ASSERT_EQ_INT(ucap.count, 3);
+    write_stub_file(ch0, "");
+    memset(&ucap, 0, sizeof(ucap));
+    ASSERT_EQ_INT(wr_store_scan_book(c, &b2, &stats, cap_uid, &ucap), WR_OK);
+    ASSERT_EQ_INT(ucap.count, 3); /* a zero-byte file still needs a health check */
+    write_stub_file(ch0, "wrc-bytes");
 
     /* List books discovers meta.json */
     memset(&bcap, 0, sizeof(bcap));
@@ -1581,6 +1597,62 @@ static void test_store_v2(void) {
     /* Second migration call is an idempotent no-op */
     ASSERT_EQ_INT(wr_store_migrate_v2(c), WR_OK);
 
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
+static void test_v2_migration_recovery(void) {
+    mock_ctx_t mock = {0};
+    wr_hal_t hal = {.ctx=&mock, .http_request=mock_http, .now_ms=mock_now_ms, .random_bytes=mock_random};
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    char root[] = "./migration-test-XXXXXX";
+    ASSERT_TRUE(c && mkdtemp(root));
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+    wr_book_t book = {.book_id="demo", .version=1, .title="demo", .format=WR_FORMAT_TXT};
+    for (int i = 0; i < 6; ++i) {
+        wr_session_t session = {.access_token="mock"};
+        snprintf(session.vid, sizeof(session.vid), "mock_%d", i);
+        ASSERT_EQ_INT(wr_client_set_session(c, &session), WR_OK);
+        char dir[WR_PATH_CAP], shelf[WR_PATH_CAP], marker[WR_PATH_CAP], path[WR_PATH_CAP];
+        char key[WR_IMAGE_KEY_LEN], p[WR_PATH_CAP], q[WR_PATH_CAP], vp[WR_PATH_CAP], vq[WR_PATH_CAP];
+        ASSERT_EQ_INT(wr_store_account_dir(c, dir, sizeof(dir)), WR_OK);
+        ASSERT_EQ_INT(wr_store_ensure_dir(dir), WR_OK);
+        ASSERT_EQ_INT(wr_store_shelf_path(c, shelf, sizeof(shelf)), WR_OK);
+        if (i == 0) write_stub_file(shelf, "{");
+        else if (i != 1) ASSERT_EQ_INT(wr_store_save_shelf(c, &book, 1), WR_OK);
+        int version = i == 2 ? 2 : 1;
+        wr_cache_key(i == 2 ? "demo|2" : "demo|1", key);
+        snprintf(p, sizeof(p), "%s/pos-%s.wrp", dir, key);
+        snprintf(q, sizeof(q), "%s/pos-%s.wrq.bak", dir, key);
+        snprintf(marker, sizeof(marker), "%s/.layout_v2", dir);
+        ASSERT_EQ_INT(wr_store_progress_path(c, "demo", version, "wrp", vp, sizeof(vp)), WR_OK);
+        ASSERT_EQ_INT(wr_store_progress_path(c, "demo", version, "wrq.bak", vq, sizeof(vq)), WR_OK);
+        if (i == 5) {
+            ASSERT_EQ_INT(wr_store_migrate_v2(c), WR_OK);
+            ASSERT_TRUE(file_exists_reg(marker));
+            continue;
+        }
+        write_stub_file(p, "WRP3-local");
+        write_stub_file(q, "WRQ1-pending");
+        snprintf(path, sizeof(path), "%s/progress", dir);
+        if (i == 3) write_stub_file(path, "not a directory");
+        if (i == 4) {
+            ASSERT_EQ_INT(wr_store_ensure_dir(path), WR_OK);
+            write_stub_file(vp, "different");
+        }
+        ASSERT_TRUE(wr_store_migrate_v2(c) != WR_OK);
+        ASSERT_TRUE(!file_exists_reg(marker) && file_exists_reg(p) && file_exists_reg(q));
+        if (i == 3) ASSERT_EQ_INT(remove(path), 0);
+        if (i == 4) ASSERT_EQ_INT(remove(vp), 0);
+        wr_book_t restored = book;
+        restored.version = version;
+        ASSERT_EQ_INT(wr_store_save_shelf(c, &restored, 1), WR_OK);
+        snprintf(path, sizeof(path), "%s/unknown.keep", dir);
+        write_stub_file(path, "untouched");
+        ASSERT_EQ_INT(wr_store_migrate_v2(c), WR_OK);
+        ASSERT_TRUE(file_exists_reg(marker) && file_exists_reg(vp) && file_exists_reg(vq));
+        ASSERT_TRUE(file_exists_reg(path));
+    }
     wr_client_destroy(c);
     ASSERT_EQ_INT(rm_rf(root), 0);
 }
@@ -1670,9 +1742,37 @@ static void test_raw_chapter_wrz(void) {
     ASSERT_EQ_STR((const char *)out.data, "Hello TXT Reader");
     wr_buf_free(&out);
 
+    ASSERT_EQ_INT(wr_offline_verify_archive(c, &txt_book, 1, NULL, NULL), WR_OK);
+    char cache_path[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_offline_path(c, &txt_book, 1, cache_path, sizeof(cache_path)), WR_OK);
+    write_stub_file(cache_path, "damaged");
+    ASSERT_EQ_INT(wr_offline_verify_archive(c, &txt_book, 1, NULL, NULL), WR_ERR_ARCHIVE);
+
     /* 3. Corrupted .wrz fails CRC verification */
     char wrz_p[WR_PATH_CAP];
     ASSERT_EQ_INT(wr_raw_chapter_path(c, &epub_book, 1, wrz_p, sizeof(wrz_p)), WR_OK);
+    /* A valid checksum cannot turn the wrong format or flags into a match. */
+    uint8_t *raw = malloc(bytes);
+    FILE *src = fopen(wrz_p, "rb");
+    ASSERT_TRUE(src && raw && bytes > 20 && fread(raw, 1, bytes, src) == bytes);
+    fclose(src);
+    for (int field = 8; field <= 9; ++field) {
+        uint8_t old = raw[field];
+        raw[field] = field == 8 ? WR_FORMAT_TXT : 0;
+        uint32_t sum = wr_crc32(0, raw, bytes - 4);
+        FILE *dst = fopen(wrz_p, "wb");
+        ASSERT_TRUE(dst && fwrite(raw, 1, bytes - 4, dst) == bytes - 4);
+        for (int i = 0; i < 4; ++i) ASSERT_TRUE(fputc((sum >> (8 * i)) & 255, dst) != EOF);
+        fclose(dst);
+        uint32_t invalid_size = 0, invalid_crc = 0;
+        ASSERT_EQ_INT(wr_raw_chapter_stat(c, &epub_book, 1, &invalid_size, &invalid_crc), WR_ERR_ARCHIVE);
+        ASSERT_EQ_INT(wr_raw_chapter_unpack_to_wrc(c, &epub_book, 1), WR_ERR_ARCHIVE);
+        raw[field] = old;
+    }
+    FILE *restore = fopen(wrz_p, "wb");
+    ASSERT_TRUE(restore && fwrite(raw, 1, bytes, restore) == bytes);
+    fclose(restore);
+    free(raw);
     FILE *fp = fopen(wrz_p, "r+b");
     ASSERT_TRUE(fp != NULL);
     ASSERT_EQ_INT(fseek(fp, 20, SEEK_SET), 0);
@@ -1702,6 +1802,7 @@ int main(void) {
     RUN_TEST(test_keys_and_image_probe);
     RUN_TEST(test_book_update_progress);
     RUN_TEST(test_store_v2);
+    RUN_TEST(test_v2_migration_recovery);
     RUN_TEST(test_raw_chapter_wrz);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);

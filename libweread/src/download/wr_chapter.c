@@ -399,7 +399,9 @@ wr_err_t wr_raw_chapter_stat(wr_client_t *c, const wr_book_t *b, int32_t uid,
     int32_t stored_uid = (int32_t)wrz_u32(hdr + 4);
     uint16_t key_len = wrz_u16(hdr + 10);
     uint32_t payload_len = wrz_u32(hdr + 12);
-    if (stored_uid != uid || key_len >= 256 || payload_len == 0 || payload_len > WR_CHAPTER_ARCHIVE_MAX_CAP) {
+    if (stored_uid != uid || (hdr[8] != WR_FORMAT_EPUB && hdr[8] != WR_FORMAT_TXT) ||
+        (b->format != WR_FORMAT_UNKNOWN && hdr[8] != b->format) || hdr[9] != (key_len != 0) ||
+        key_len >= 256 || payload_len == 0 || payload_len > WR_CHAPTER_ARCHIVE_MAX_CAP) {
         wr_free(&c->hal, buf);
         fclose(f);
         return WR_ERR_ARCHIVE;
@@ -451,6 +453,7 @@ static wr_err_t read_wrz_file(wr_client_t *c, const wr_book_t *b, int32_t uid,
     uint16_t key_len = wrz_u16(hdr + 10);
     uint32_t payload_len = wrz_u32(hdr + 12);
     if (stored_uid != uid || (fmt != WR_FORMAT_EPUB && fmt != WR_FORMAT_TXT) ||
+        (b->format != WR_FORMAT_UNKNOWN && fmt != b->format) || hdr[9] != (key_len != 0) ||
         key_len >= 256 || payload_len == 0 || payload_len > WR_CHAPTER_ARCHIVE_MAX_CAP) {
         fclose(f);
         return WR_ERR_ARCHIVE;

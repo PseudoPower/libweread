@@ -1216,7 +1216,7 @@ wr_err_t wr_store_scan_book(wr_client_t *c, const wr_book_t *book,
                 }
                 int fn = snprintf(s->fpath, sizeof(s->fpath), "%s/%s", s->bpath, fde->d_name);
                 if (fn <= 0 || (size_t)fn >= sizeof(s->fpath)) continue;
-                if (stat(s->fpath, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) continue;
+                if (stat(s->fpath, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) continue;
                 uint32_t sz = (uint32_t)st.st_size;
                 local.total_bytes += sz;
                 if (is_wrc) local.wrc_count++;
@@ -1349,60 +1349,124 @@ wr_err_t wr_store_list_books(wr_client_t *c, wr_book_cb cb, void *ctx) {
  * Preserves shelf.jsonl, migrates progress & catalogs, purges legacy flat caches.
  * ========================================================================== */
 
-static void move_if_exists(const char *src, const char *dst) {
+/* Move only files with a known owner. Never choose between conflicting
+ * bookmarks or queues on the user's behalf. Successful renames are safe
+ * to replay if the card disappears before the marker is committed. */
+static bool move_if_exists(const char *src, const char *dst) {
     struct stat st;
-    if (stat(src, &st) != 0 || !S_ISREG(st.st_mode)) return;
-    if (stat(dst, &st) == 0) {
-        remove(src);
-        return;
-    }
-    if (!wr_ensure_parent_dir(dst)) return;
-    if (rename(src, dst) != 0) {
-        if (stat(dst, &st) == 0) remove(src);
-    }
+    if (stat(src, &st) != 0) return errno == ENOENT;
+    if (!S_ISREG(st.st_mode) || stat(dst, &st) == 0 || errno != ENOENT) return false;
+    return wr_ensure_parent_dir(dst) && rename(src, dst) == 0;
 }
 
 typedef struct {
     wr_client_t *client;
     char account[WR_PATH_CAP];
-    char p1[WR_PATH_CAP];
-    char p2[WR_PATH_CAP];
-    char p3[WR_PATH_CAP];
-    char p4[WR_PATH_CAP];
+    char src[WR_PATH_CAP];
+    char dst[WR_PATH_CAP];
 } migrate_ctx_t;
 
 static bool on_migrate_book(const wr_book_t *book, void *ctx) {
     migrate_ctx_t *m = ctx;
-    char id_ver[WR_MAX_BOOK_ID_LEN + 24];
-    char legacy_key[WR_IMAGE_KEY_LEN];
+    char id_ver[WR_MAX_BOOK_ID_LEN + 24], key[WR_IMAGE_KEY_LEN];
     int n = snprintf(id_ver, sizeof(id_ver), "%s|%ld", book->book_id, (long)book->version);
-    if (n <= 0 || (size_t)n >= sizeof(id_ver)) return true;
-    wr_cache_key(id_ver, legacy_key);
-
-    /* 1. Migrate reading progress (.wrp/.wrq and their .bak backups) -> progress/ */
-    static const char *const prog_exts[] = { "wrp", "wrp.bak", "wrq", "wrq.bak" };
-    for (size_t i = 0; i < sizeof(prog_exts) / sizeof(*prog_exts); ++i) {
-        if (snprintf(m->p1, sizeof(m->p1), "%s/pos-%s.%s", m->account, legacy_key, prog_exts[i]) < (int)sizeof(m->p1) &&
-            wr_store_progress_path(m->client, book->book_id, book->version, prog_exts[i],
-                                   m->p2, sizeof(m->p2)) == WR_OK) {
-            move_if_exists(m->p1, m->p2);
-        }
+    if (n <= 0 || (size_t)n >= sizeof(id_ver)) return false;
+    wr_cache_key(id_ver, key);
+    static const char *const exts[] = { "wrp", "wrp.bak", "wrq", "wrq.bak" };
+    for (size_t i = 0; i < sizeof(exts) / sizeof(*exts); ++i) {
+        n = snprintf(m->src, sizeof(m->src), "%s/pos-%s.%s", m->account, key, exts[i]);
+        if (n <= 0 || (size_t)n >= sizeof(m->src) ||
+            wr_store_progress_path(m->client, book->book_id, book->version, exts[i],
+                                   m->dst, sizeof(m->dst)) != WR_OK ||
+            !move_if_exists(m->src, m->dst)) return false;
     }
-
-    /* 2. Migrate catalog (toc-<key>.jsonl[.bak]) -> books/<dir>/v<ver>/toc.jsonl + meta.json */
-    struct stat st1, st2;
-    bool has_toc = snprintf(m->p1, sizeof(m->p1), "%s/toc-%s.jsonl", m->account, legacy_key) < (int)sizeof(m->p1) &&
-                   stat(m->p1, &st1) == 0 && S_ISREG(st1.st_mode);
-    bool has_bak = snprintf(m->p2, sizeof(m->p2), "%s/toc-%s.jsonl.bak", m->account, legacy_key) < (int)sizeof(m->p2) &&
-                   stat(m->p2, &st2) == 0 && S_ISREG(st2.st_mode);
-    if ((has_toc || has_bak) && wr_store_toc_path(m->client, book, m->p3, sizeof(m->p3)) == WR_OK) {
-        if (has_toc) move_if_exists(m->p1, m->p3);
-        if (has_bak && snprintf(m->p4, sizeof(m->p4), "%s.bak", m->p3) < (int)sizeof(m->p4)) {
-            move_if_exists(m->p2, m->p4);
+    bool saved_meta = false;
+    for (int i = 0; i < 2; ++i) {
+        n = snprintf(m->src, sizeof(m->src), "%s/toc-%s.jsonl%s", m->account, key, i ? ".bak" : "");
+        if (n <= 0 || (size_t)n >= sizeof(m->src)) return false;
+        struct stat st;
+        if (stat(m->src, &st) != 0) {
+            if (errno == ENOENT) continue;
+            return false;
         }
-        (void)wr_store_save_book_meta(m->client, book);
+        if (!saved_meta && wr_store_save_book_meta(m->client, book) != WR_OK) return false;
+        saved_meta = true;
+        if (wr_store_toc_path(m->client, book, m->dst, sizeof(m->dst)) != WR_OK ||
+            (i && append_path(m->dst, sizeof(m->dst), ".bak") != WR_OK) ||
+            !move_if_exists(m->src, m->dst)) return false;
     }
     return true;
+}
+
+static bool legacy_cache(const char *name) {
+    const bool cover = !strncmp(name, "cov-", 4);
+    const bool text = !strncmp(name, "ch-", 3);
+    const char *key = name + (cover ? 4 : text ? 3 : 0);
+    if (strspn(key, "0123456789abcdef") != 32) return false;
+    const char *ext = key + 32;
+    if (cover) return !strcmp(ext, ".a2l8");
+    if (text) {
+        if (*ext != '-') return false;
+        size_t digits = strspn(++ext, "0123456789");
+        return digits && !strcmp(ext + digits, ".wrt");
+    }
+    return !strcmp(ext, ".wrc") || !strcmp(ext, ".img") || !strcmp(ext, ".epub");
+}
+
+/* Complete the inventory before any cleanup. A missing shelf is normal
+ * on first use, but cannot be used to map legacy progress to book IDs. */
+static bool inventory(migrate_ctx_t *m, bool *legacy, bool *shelf, bool purge) {
+    DIR *d = opendir(m->account);
+    if (!d) return false;
+    bool ok = true;
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(d);
+        if (!de) { ok = !errno; break; }
+        const char *name = de->d_name;
+        if (!strncmp(name, "pos-", 4) || !strncmp(name, "toc-", 4)) *legacy = true;
+        if (!strcmp(name, "shelf.jsonl") || !strcmp(name, "shelf.jsonl.bak")) *shelf = true;
+        if (!purge || !legacy_cache(name)) continue;
+        int n = snprintf(m->src, sizeof(m->src), "%s/%s", m->account, name);
+        struct stat st;
+        if (n <= 0 || (size_t)n >= sizeof(m->src) || stat(m->src, &st) != 0 ||
+            !S_ISREG(st.st_mode) || remove(m->src) != 0) {
+            ok = false;
+            break;
+        }
+    }
+    return closedir(d) == 0 && ok;
+}
+
+static wr_err_t migrate_layout(migrate_ctx_t *m) {
+    wr_err_t rc = wr_store_account_dir(m->client, m->account, sizeof(m->account));
+    if (rc != WR_OK) return rc;
+    int n = snprintf(m->dst, sizeof(m->dst), "%s/.layout_v2", m->account);
+    if (n <= 0 || (size_t)n >= sizeof(m->dst)) return WR_ERR_INVALID_ARG;
+    struct stat st;
+    if (stat(m->dst, &st) == 0) return S_ISREG(st.st_mode) ? WR_OK : WR_ERR_STORAGE;
+    if (errno != ENOENT || wr_store_ensure_dir(m->account) != WR_OK) return WR_ERR_STORAGE;
+    static const char *const subdirs[] = {
+        "covers", "progress", "books", "cache", "cache/img", "cache/meta", "cache/tmp"
+    };
+    for (size_t i = 0; i < sizeof(subdirs) / sizeof(*subdirs); ++i) {
+        n = snprintf(m->src, sizeof(m->src), "%s/%s", m->account, subdirs[i]);
+        if (n <= 0 || (size_t)n >= sizeof(m->src) ||
+            wr_store_ensure_dir(m->src) != WR_OK) return WR_ERR_STORAGE;
+    }
+    bool legacy = false, shelf = false;
+    if (!inventory(m, &legacy, &shelf, false)) return WR_ERR_STORAGE;
+    if (legacy || shelf) {
+        rc = wr_store_load_shelf(m->client, legacy ? on_migrate_book : NULL, m);
+        if (rc != WR_OK) return rc == WR_ERR_ABORTED ? WR_ERR_STORAGE : rc;
+        legacy = false;
+        if (!inventory(m, &legacy, &shelf, false) || legacy) return WR_ERR_STORAGE;
+        if (!inventory(m, &legacy, &shelf, true) || legacy) return WR_ERR_STORAGE;
+    }
+    static const uint8_t tag[] = "v2\n";
+    n = snprintf(m->dst, sizeof(m->dst), "%s/.layout_v2", m->account);
+    if (n <= 0 || (size_t)n >= sizeof(m->dst)) return WR_ERR_INVALID_ARG;
+    return write_atomic_bytes(m->dst, tag, sizeof(tag) - 1, false) ? WR_OK : WR_ERR_STORAGE;
 }
 
 wr_err_t wr_store_migrate_v2(wr_client_t *c) {
@@ -1410,65 +1474,7 @@ wr_err_t wr_store_migrate_v2(wr_client_t *c) {
     migrate_ctx_t *m = wr_alloc(&c->hal, sizeof(*m));
     if (!m) return WR_ERR_NOMEM;
     m->client = c;
-
-    wr_err_t rc = wr_store_account_dir(c, m->account, sizeof(m->account));
-    if (rc != WR_OK) {
-        wr_free(&c->hal, m);
-        return rc;
-    }
-    if (snprintf(m->p1, sizeof(m->p1), "%s/.layout_v2", m->account) >= (int)sizeof(m->p1)) {
-        wr_free(&c->hal, m);
-        return WR_ERR_INVALID_ARG;
-    }
-
-    struct stat st;
-    if (stat(m->p1, &st) == 0 && S_ISREG(st.st_mode)) {
-        wr_free(&c->hal, m);
-        return WR_OK;
-    }
-
-    if (wr_store_ensure_dir(m->account) != WR_OK) {
-        wr_free(&c->hal, m);
-        return WR_ERR_STORAGE;
-    }
-    static const char *const subdirs[] = {
-        "covers", "progress", "books", "cache", "cache/img", "cache/meta", "cache/tmp"
-    };
-    for (size_t i = 0; i < sizeof(subdirs) / sizeof(*subdirs); ++i) {
-        if (snprintf(m->p2, sizeof(m->p2), "%s/%s", m->account, subdirs[i]) < (int)sizeof(m->p2)) {
-            (void)wr_store_ensure_dir(m->p2);
-        }
-    }
-
-    /* Step 1: Use shelf.jsonl to migrate progress and TOC snapshots into v2 paths. */
-    (void)wr_store_load_shelf(c, on_migrate_book, m);
-
-    /* Step 2: Purge all remaining legacy flat files directly in <account>/.
-     * Keep shelf.jsonl, shelf.jsonl.bak, .layout_v2 and never recurse into new subdirs. */
-    DIR *d = opendir(m->account);
-    if (!d) {
-        wr_free(&c->hal, m);
-        return WR_ERR_STORAGE;
-    }
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        const char *name = de->d_name;
-        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
-            strcmp(name, "shelf.jsonl") == 0 || strcmp(name, "shelf.jsonl.bak") == 0 ||
-            strcmp(name, ".layout_v2") == 0) {
-            continue;
-        }
-        int n = snprintf(m->p2, sizeof(m->p2), "%s/%s", m->account, name);
-        if (n <= 0 || (size_t)n >= sizeof(m->p2)) continue;
-        if (stat(m->p2, &st) == 0 && S_ISREG(st.st_mode)) {
-            remove(m->p2);
-        }
-    }
-    closedir(d);
-
-    static const uint8_t tag[] = "v2\n";
-    bool ok = snprintf(m->p1, sizeof(m->p1), "%s/.layout_v2", m->account) < (int)sizeof(m->p1) &&
-              write_atomic_bytes(m->p1, tag, sizeof(tag) - 1, false);
+    wr_err_t rc = migrate_layout(m);
     wr_free(&c->hal, m);
-    return ok ? WR_OK : WR_ERR_STORAGE;
+    return rc;
 }

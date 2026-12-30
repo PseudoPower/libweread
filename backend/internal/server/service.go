@@ -128,7 +128,11 @@ func (s *Server) switchClient(useDemo bool) error {
 		}
 	}
 	if ok, _ := c.Session(); ok {
-		_ = c.MigrateV2()
+		start := time.Now()
+		if migration := c.MigrateV2(); migration != nil {
+			// Keep the session usable so a shelf refresh can restore the mapping.
+			s.operation("wr_store_migrate_v2", start, migration)
+		}
 	}
 	if s.client != nil {
 		s.client.Close()
@@ -291,7 +295,10 @@ func (s *Server) login(ctx context.Context) {
 			err = c.Login()
 			s.operation(stage, start, err)
 			if err == nil {
-				_ = c.MigrateV2()
+				stage = "wr_store_migrate_v2"
+				start = time.Now()
+				err = c.MigrateV2()
+				s.operation(stage, start, err)
 			}
 			break
 		}

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "zip.h"
 #include <limits.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 static uint16_t u16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
@@ -152,29 +153,37 @@ static bool seal(ep_zip_t *z) {
            !ferror(out) && !fflush(out) && !fsync(fileno(out));
 }
 
+static bool verify_record(FILE *f, uint8_t *block, const char *name, uint32_t offset,
+                          uint32_t left, uint32_t crc) {
+    if (ftell(f) != (long)offset) return false;
+    char actual[EP_NAME];
+    uint8_t h[30];
+    size_t len = strlen(name);
+    if (fread(h, 1, 30, f) != 30 || u32(h) != 0x04034b50 || u32(h + 6) ||
+        u32(h + 14) != crc || u32(h + 18) != left || u32(h + 22) != left ||
+        u32(h + 26) != len || fread(actual, 1, len, f) != len || memcmp(name, actual, len))
+        return false;
+    uint32_t sum = 0;
+    while (left) {
+        size_t n = left < EP_BLOCK ? left : EP_BLOCK;
+        if (fread(block, 1, n, f) != n) return false;
+        sum = wr_crc32(sum, block, n);
+        left -= (uint32_t)n;
+    }
+    if (sum != crc) return false;
+    return true;
+}
+
 /* Re-read the completed file before publishing. The directory spool lets
  * us check each local record in one sequential pass even on small SD hosts. */
 static bool verify(ep_zip_t *z) {
     FILE *f = z->output.fp;
     if (fseek(f, 0, SEEK_SET) || fseek(z->dir, 0, SEEK_SET)) return false;
     for (unsigned i = 0; i < z->count; ++i) {
-        char name[EP_NAME], actual[EP_NAME];
+        char name[EP_NAME];
         uint32_t offset, left, crc;
-        if (!ep_next(z->dir, name, &offset, &left, &crc) || ftell(f) != (long)offset) return false;
-        uint8_t h[30];
-        size_t len = strlen(name);
-        if (fread(h, 1, 30, f) != 30 || u32(h) != 0x04034b50 || u32(h + 6) ||
-            u32(h + 14) != crc || u32(h + 18) != left || u32(h + 22) != left ||
-            u32(h + 26) != len || fread(actual, 1, len, f) != len || memcmp(name, actual, len))
-            return false;
-        uint32_t sum = 0;
-        while (left) {
-            size_t n = left < EP_BLOCK ? left : EP_BLOCK;
-            if (fread(z->block, 1, n, f) != n) return false;
-            sum = wr_crc32(sum, z->block, n);
-            left -= (uint32_t)n;
-        }
-        if (sum != crc) return false;
+        if (!ep_next(z->dir, name, &offset, &left, &crc) ||
+            !verify_record(f, z->block, name, offset, left, crc)) return false;
     }
     long pos = ftell(f);
     if (pos < 0 || fseek(z->dir, 0, SEEK_SET)) return false;
@@ -266,6 +275,60 @@ wr_err_t ep_stream(wr_client_t *c, const wr_book_t *b, int32_t uid, const char *
     }
     if (rc == WR_OK && crc != expected) rc = WR_ERR_ARCHIVE;
     wr_free(&c->hal, buf);
+    fclose(f);
+    return rc;
+}
+
+/* Validate the directory and all local records, including images. Walk
+ * both streams once instead of searching the directory for every UID. */
+wr_err_t wr_offline_verify_archive(wr_client_t *c, const wr_book_t *book, int32_t uid,
+                                   wr_verified_uid_cb cb, void *ctx) {
+    if (!c || !book || uid < -1) return WR_ERR_INVALID_ARG;
+    char path[WR_PATH_CAP];
+    wr_err_t rc = ep_path(c, book, uid, path);
+    if (rc != WR_OK) return rc;
+    FILE *f = fopen(path, "rb");
+    FILE *dir = f ? fopen(path, "rb") : NULL;
+    if (!dir) {
+        if (f) fclose(f);
+        return WR_ERR_STORAGE;
+    }
+    uint8_t *block = wr_alloc(&c->hal, EP_BLOCK);
+    uint8_t footer[22];
+    bool found = false;
+    bool mime = false, container = false, manifest = false;
+    rc = WR_ERR_ARCHIVE;
+    if (!block) { rc = WR_ERR_NOMEM; goto done; }
+    if (fseek(dir, -22, SEEK_END)) goto done;
+    long end = ftell(dir);
+    if (end <= 0 || fread(footer, 1, 22, dir) != 22 || u32(footer) != 0x06054b50 ||
+        u32(footer + 4) || u16(footer + 20) || u16(footer + 8) != u16(footer + 10) ||
+        (uint64_t)u32(footer + 16) + u32(footer + 12) != (uint64_t)end ||
+        fseek(dir, u32(footer + 16), SEEK_SET)) goto done;
+    for (unsigned i = 0; i < u16(footer + 10); ++i) {
+        char name[EP_NAME];
+        uint32_t offset, size, crc;
+        if (!ep_next(dir, name, &offset, &size, &crc) ||
+            !verify_record(f, block, name, offset, size, crc)) goto done;
+        if (size && uid < 0) {
+            if (!strcmp(name, "mimetype")) mime = true;
+            if (!strcmp(name, "META-INF/container.xml")) container = true;
+            if (!strcmp(name, "OEBPS/content.opf")) manifest = true;
+        }
+        if (!strncmp(name, "OEBPS/c", 7) && name[7] >= '0' && name[7] <= '9') {
+            char *suffix;
+            unsigned long id = strtoul(name + 7, &suffix, 10);
+            if (strcmp(suffix, ".xhtml") || id > INT32_MAX) continue;
+            if (!size || (name[7] == '0' && suffix != name + 8)) goto done;
+            if (uid < 0 || id == (unsigned long)uid) found = true;
+            if (cb && !cb((int32_t)id, ctx)) { rc = WR_ERR_ABORTED; goto done; }
+        }
+    }
+    if (uid < 0 && !(mime && container && manifest)) goto done;
+    if (found && ftell(dir) == end && ftell(f) == (long)u32(footer + 16)) rc = WR_OK;
+done:
+    wr_free(&c->hal, block);
+    fclose(dir);
     fclose(f);
     return rc;
 }
