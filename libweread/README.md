@@ -13,6 +13,19 @@ MVP 功能覆盖：
 - 图文接口按块输出正文，按文档顺序报告图片的 UTF-8 字节偏移和缓存键
 - 可选的排版元素回调可区分段落、标题、换行、文本范围、普通插图、行内小图和脚注
 
+## 与 InkBook 和阅读引擎的边界（方案 B）
+
+按[五仓集成指南 D2、D4](https://github.com/PseudoPower/inkbook/blob/main/docs/integration-weread.md)，`libweread` 独立提供协议、目录、章节缓存和进度同步能力。CLI、下载器和 Web 客户端无需引入 `ibreader`。以下是集成目标和验收条件。
+
+| 构建配置 | 预期行为 |
+|---|---|
+| 关闭 `WR_WITH_IKB` | 保留原有离线格式和 API。没有 InkBook 或阅读引擎的源码、头文件和库时，仍能构建并运行离线测试 |
+| 开启 `WR_WITH_IKB` | 新增对 `inkbook` 中 `libikb` 的依赖，支持章节展开、迁移与整书合并。单独使用 SDK 仍无需 `ibreader` |
+
+两种配置下，公共接口都使用书籍、版本、章节 UID 和文本偏移等数据，不暴露 `rd_source_t`、`rd_session_t` 或 Provider 类型。SDK 负责缓存查找、文件发布、进度换算和离线队列。调用方可以区分尚未缓存、读取失败与数据损坏。
+
+[`weread-app`](https://github.com/PseudoPower/weread-app/blob/main/docs/reader-integration.md) 维护 `rd_source_weread`，把上述结果映射为阅读器事件。缺章任务调度、会话重载和页面刷新都在 SDK 外处理。
+
 ## 目录结构
 
 ```text
