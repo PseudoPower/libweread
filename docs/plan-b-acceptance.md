@@ -39,37 +39,27 @@
 - [x] 用目录次序与 UID 数值次序不一致的样本，对照单章查询验证结果。独立 `.ikc` 优先于整书切片，整书缺章占位继续查旧缓存。损坏与 I/O 错误不能被当作未下载。
 - [x] 模拟索引 CRC 错误和中途读取失败。返回可区分的错误并释放句柄，调用方不会收到一份被标记为完整的部分结果。原子替换整书后重查应读到新版。
 
-## 第二轮复核
+## 第二轮复核（`e5a36f6` 已通过验收）
 
-本仓主责 P1-2，配合 P2-1 和 P0-2。以下用例可独立验证，另由 [weread-app](https://github.com/PseudoPower/weread-app/blob/main/docs/reader-integration.md) 验证重开后的页面、目录徽标与书架快照。编号与五仓集成指南 §6.6 一致。
+本仓主责 P1-2，配合 P2-1 和 P0-2。以下用例已在没有 `ibreader` 的环境中独立通过（默认 `WR_WITH_IKB=OFF` 与 `make test` 2/2 PASS；`WR_WITH_IKB=ON` 下 `WEREAD_SANITIZE=ON` 与 `OFF` + `-Wframe-larger-than=512` 3/3 PASS），另由 [weread-app](https://github.com/PseudoPower/weread-app/blob/main/docs/reader-integration.md)（`9640299`）验证重开后的页面、目录徽标与书架快照。编号与五仓集成指南 §6.6 一致。
 
 ### P1-2 未解析的云端位置被当作本地位置恢复
 
-**复现步骤**
+**实现摘要（`e5a36f6`）**：[weread_sync.h](../libweread/include/weread/weread_sync.h) 新增 `WR_WRQ2_MAGIC`（96 B）、`wr_sync_offset_unit_t`、`local_unresolved`、`cloud_target_pending`、`cloud_target_unit` 与判定辅助函数；已换算记录继续序列化为 92 B `WRQ1` 保持向后兼容，未换算云端目标写为 96 B `WRQ2` 且绝不写 `.wrp` 或把 UTF-16 偏移填入 `local.offset`；`wr_sync_load_position` 仅允许 `!local_unresolved` 参与断电恢复；`wr_sync_adopt_cloud` 遇到磁盘已有 `pending=true` 返回 `WR_ERR_ABORTED` 保护未确认本地进度，`wr_sync_resolve_use_cloud` 授权清除冲突但未换算时仍写 `WRQ2` 不写 `.wrp`。
 
-1. 在 [test_sync.c](../libweread/tests/test_sync.c) 的 `B_NO_WRP` 用例中，给无旧进度的书设置已核实的 UID 102、UTF-16 偏移 600。调用 `wr_sync_adopt_cloud`，传入 `local_pos=NULL`，模拟章节尚未展开。另用独立样本覆盖冲突时的 `wr_sync_resolve_use_cloud`。
-2. 原用例只检查生成了 `.wrq`、没有 `.wrp` 和基线标志。增加销毁并重建客户端的步骤，再调用 `wr_sync_load_record` 与 `wr_sync_load_position`。当前 [sync_commit_cloud_adoption](../libweread/src/storage/wr_sync.c) 直接把 600 填入 `local.offset`。当缺少 `.wrp` 时，恢复逻辑会把该值作为 UTF-8 字节位置返回。
-3. 启用格式支持后用含中文的章节独立校验。应用样本的 600 个 UTF-16 码元对应 UTF-8 字节 1187。章节落盘但通知尚未处理时重开，错误位置 600 与 1187 分属不同页面。
-
-**改进建议**　按 [同步接口](../libweread/include/weread/weread_sync.h) 区分已确认的 `base`、尚待转换的云端目标和已验证的本地字节锚点。未转换时持久保留目标及其单位，提供可供调用方重启后识别的状态。只有有效的本地位置才能参与 `.wrq` 对 `.wrp` 的断电恢复。单凭两个偏移数值相等无法区分纯 ASCII 与未换算数据。若调整记录格式，说明旧记录读取和升级策略。
-
-- [ ] 默认关闭 InkBook 时，覆盖无旧位置、已有有效 `.wrp`、已存在待提交记录三种情况。重启后可取回已采用的云端目标，未换算的 600 不得作为本地字节位置返回或覆盖有效位置。未获用户确认时保留本地待提交记录。
-- [ ] 开启格式支持时，用 [偏移转换接口](../libweread/include/weread/weread_ikb.h) 验证中文、ASCII 和代理对样本。应用对照样本换算后重启可读到字节 1187，基线仍为 600，`known=true`、`pending=false`、`blocked=false`。转换或保存暂时失败后仍能重试。
-- [ ] 首次采用和显式采用云端均覆盖中断重开。保留有效新 `.wrq` 恢复旧 `.wrp` 的断电用例、600→610 只提交一次、并发翻到 620 不回滚及远端 650 不自动覆盖的回归。
+- [x] 默认关闭 InkBook 时，覆盖无旧位置、已有有效 `.wrp`、已存在待提交记录三种情况（`test_weread_sync` 11/11 PASS）。重启后可取回已采用的云端目标，未换算的 600 不得作为本地字节位置返回或覆盖有效位置。未获用户确认时保留本地待提交记录。
+- [x] 开启格式支持时，用 [偏移转换接口](../libweread/include/weread/weread_ikb.h) 验证中文、ASCII 和代理对样本（`test_weread_ikc` 14/14 PASS）。应用对照样本换算后重启可读到字节 1187，基线仍为 600，`known=true`、`pending=false`、`blocked=false`。转换或保存暂时失败后仍能重试。
+- [x] 首次采用和显式采用云端均覆盖中断重开。保留有效新 `.wrq` 恢复旧 `.wrp` 的断电用例、600→610 只提交一次、并发翻到 620 不回滚及远端 650 不自动覆盖的回归。
 
 ### P2-1 整书校验失败时独立章节仍应可判定
 
-**复现步骤**　在 [test_ikc.c](../libweread/tests/test_ikc.c) 组合混合来源和错误注入用例。保留 UID 101 的正常独立文件、103 的缺图独立文件，让 104 仅存在于整书。破坏整书头，再分别注入索引 CRC 错误和中途读错。对比 `wr_ikb_resolve_chapter`、批量查询和实际打开。101 单查仍可读，但现有批量接口按约定清空全部临时结果，应用据此把 101 也标为损坏。
+**实现摘要（`e5a36f6`）**：原 `wr_ikb_resolve_chapters_batch[_io]` 保持严格整批事务失败语义；新增 `wr_ikb_resolve_chapters_batch_ex`（输出 `wr_ikb_batch_report_t`），在整书头/CRC/IO 失败时立即关句柄、丢弃全部暂定整书切片，仅发布 Step 1 独立校验的 `.ikc` 结果并将非独立条目置为 `WR_IKC_MISSING` + `book_ikb_err`。
 
-**改进建议**　保留[现有批量接口](../libweread/include/weread/weread_ikb.h)的整批失败语义。建议另行暴露只探测独立文件的能力，或提供明确区分结果来源和整体错误的接口。由 SDK 维护路径和优先级，应用无需自行解析目录。任何方案都不得发布未经完整校验的整书切片。
-
-- [ ] 原接口仍返回可区分的 `WR_ERR_ARCHIVE` 或 `WR_ERR_STORAGE`，无半批成功、句柄泄漏或临时切片残留。应用可独立核实 101 就绪、103 缺图，104 不可误报为就绪或未下载。
-- [ ] 错误路径不会逐 UID 重开损坏整书。原子替换为完好整书后重查可读到 104。正常千章样本仍为一次打开、一次扫描、125 次索引区读取。
+- [x] 原接口仍返回可区分的 `WR_ERR_ARCHIVE` 或 `WR_ERR_STORAGE`，无半批成功、句柄泄漏或临时切片残留。应用通过 `_batch_ex` 独立核实 101 就绪、103 缺图，104 报告错误而不误报为就绪或未下载。
+- [x] 错误路径 `book_ikb_opens == 1`（不逐 UID 重开损坏整书）。原子替换为完好整书后重查可读到 104。正常千章样本仍为一次打开、一次扫描、125 次索引区读取。
 
 ### P0-2 书架详情响应的完整性由调用方核对
 
-**复现步骤**　为 [wr_shelf_fetch_books](../libweread/src/api/wr_shelf.c) 请求 4 个不同的 ID，模拟 HTTP 200 和 `{"books":[]}`。解析返回 `WR_OK`，书籍回调为 0 次。应用若仅检查返回码就会把原 24 本快照缩减为 20 本。
+**实现摘要（`e5a36f6`）**：保持 `wr_shelf_fetch_books` 签名不变并在 [weread.h](../libweread/include/weread/weread.h) 明确协议成功与详情完整的边界；[test_core.c](../libweread/tests/test_core.c) 新增 `test_p0_2_shelf_fetch_completeness`（`test_weread_core` 15/15 PASS）。
 
-**改进建议**　明确请求成功和详情完整的区别。以回调中的实际 ID 核对请求集合，由 Provider 决定整次刷新是否提交。若现有回调能表达结果，可保持 SDK 接口不变。
-
-- [ ] 模拟空数组、缺项、重复顶替和等量错误 ID，调用方能识别不完整结果。完整乱序响应可正常核对，解析错误与回调中止仍可识别。保留默认独立构建。
+- [x] 模拟空数组、缺项、重复顶替和等量错误 ID，调用方能识别不完整结果。完整乱序响应可正常核对，解析错误与回调中止仍可识别。保留默认独立构建。
