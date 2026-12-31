@@ -1017,6 +1017,60 @@ wr_err_t wr_store_save_shelf(wr_client_t *c, const wr_book_t *books, size_t coun
     return rc;
 }
 
+static wr_err_t load_shelf_single_pass(FILE *fp, const wr_hal_t *hal,
+                                       wr_book_cb cb, void *ctx) {
+    shelf_reader_t *r = wr_alloc(hal, sizeof(*r));
+    if (!r) return WR_ERR_NOMEM;
+    size_t len = 0;
+    header_parse_t h;
+    memset(&h, 0, sizeof(h));
+    if (!read_line_trimmed(fp, r->buf, sizeof(r->buf), &len) ||
+        !parse_flat_object(r->buf, len, on_header_kv, &h) ||
+        h.seen != 7u || h.schema != 1 || strcmp(h.kind, "shelf") != 0 ||
+        h.rows < 0 || h.rows > WR_STORE_MAX_BOOKS) {
+        wr_free(hal, r);
+        return WR_ERR_JSON;
+    }
+    wr_book_t *rows = NULL;
+    if (cb && h.rows > 0 && h.rows <= 512) {
+        rows = wr_alloc(hal, (size_t)h.rows * sizeof(*rows));
+    }
+    if (cb && h.rows > 0 && !rows) {
+        wr_free(hal, r);
+        if (fseek(fp, 0, SEEK_SET) != 0) return WR_ERR_STORAGE;
+        wr_err_t vrc = wr_store_read_shelf_fp(fp, NULL, NULL);
+        if (vrc != WR_OK) return vrc;
+        return (fseek(fp, 0, SEEK_SET) == 0) ? wr_store_read_shelf_fp(fp, cb, ctx) : WR_ERR_STORAGE;
+    }
+    uint32_t crc = 0;
+    wr_err_t rc = WR_OK;
+    for (int32_t i = 0; i < h.rows; ++i) {
+        if (!read_line_trimmed(fp, r->buf, sizeof(r->buf), &len)) { rc = WR_ERR_JSON; break; }
+        memset(&r->book, 0, sizeof(r->book));
+        r->seen = 0;
+        r->has_cloud = false;
+        r->cloud_seen = 0;
+        if (!parse_flat_object(r->buf, len, on_shelf_kv, r) ||
+            r->seen != 127u || !r->book.book_id[0] ||
+            (r->has_cloud && r->cloud_seen != 15u)) {
+            rc = WR_ERR_JSON;
+            break;
+        }
+        crc = wr_crc32(crc, (const uint8_t *)r->buf, len);
+        if (rows) rows[i] = r->book;
+    }
+    if (rc == WR_OK && !verify_crc_trailer(fp, r->buf, sizeof(r->buf), crc))
+        rc = WR_ERR_JSON;
+    wr_free(hal, r);
+    if (rc == WR_OK && cb && rows) {
+        for (int32_t i = 0; i < h.rows; ++i) {
+            if (!cb(&rows[i], ctx)) { rc = WR_ERR_ABORTED; break; }
+        }
+    }
+    wr_free(hal, rows);
+    return rc;
+}
+
 wr_err_t wr_store_load_shelf(wr_client_t *c, wr_book_cb cb, void *ctx) {
     if (!c) return WR_ERR_INVALID_ARG;
     path_pair_t *pp = wr_alloc(&c->hal, sizeof(*pp));
@@ -1034,11 +1088,7 @@ wr_err_t wr_store_load_shelf(wr_client_t *c, wr_book_cb cb, void *ctx) {
         FILE *fp = fopen(candidates[i], "rb");
         if (!fp) continue;
         if (io) setvbuf(fp, io, _IOFBF, 8192);
-        last = wr_store_read_shelf_fp(fp, NULL, NULL);
-        if (last == WR_OK && cb) {
-            if (fseek(fp, 0, SEEK_SET) == 0) last = wr_store_read_shelf_fp(fp, cb, ctx);
-            else last = WR_ERR_STORAGE;
-        }
+        last = load_shelf_single_pass(fp, &c->hal, cb, ctx);
         fclose(fp);
         if (last == WR_OK || last == WR_ERR_ABORTED) break;
     }
@@ -1079,6 +1129,56 @@ wr_err_t wr_store_save_catalog(wr_client_t *c, const wr_book_t *book,
     return rc;
 }
 
+static wr_err_t load_catalog_single_pass(FILE *fp, const wr_hal_t *hal,
+                                         wr_chapter_cb cb, void *ctx) {
+    cat_reader_t *r = wr_alloc(hal, sizeof(*r));
+    if (!r) return WR_ERR_NOMEM;
+    size_t len = 0;
+    header_parse_t h;
+    memset(&h, 0, sizeof(h));
+    if (!read_line_trimmed(fp, r->buf, sizeof(r->buf), &len) ||
+        !parse_flat_object(r->buf, len, on_header_kv, &h) ||
+        h.seen != 7u || h.schema != 1 || strcmp(h.kind, "catalog") != 0 ||
+        h.rows < 0 || h.rows > WR_STORE_MAX_CHAPTERS) {
+        wr_free(hal, r);
+        return WR_ERR_JSON;
+    }
+    wr_chapter_t *rows = NULL;
+    if (cb && h.rows > 0 && h.rows <= 4096) {
+        rows = wr_alloc(hal, (size_t)h.rows * sizeof(*rows));
+    }
+    if (cb && h.rows > 0 && !rows) {
+        wr_free(hal, r);
+        if (fseek(fp, 0, SEEK_SET) != 0) return WR_ERR_STORAGE;
+        wr_err_t vrc = wr_store_read_catalog_fp(fp, NULL, NULL);
+        if (vrc != WR_OK) return vrc;
+        return (fseek(fp, 0, SEEK_SET) == 0) ? wr_store_read_catalog_fp(fp, cb, ctx) : WR_ERR_STORAGE;
+    }
+    uint32_t crc = 0;
+    wr_err_t rc = WR_OK;
+    for (int32_t i = 0; i < h.rows; ++i) {
+        if (!read_line_trimmed(fp, r->buf, sizeof(r->buf), &len)) { rc = WR_ERR_JSON; break; }
+        memset(&r->ch, 0, sizeof(r->ch));
+        r->seen = 0;
+        if (!parse_flat_object(r->buf, len, on_cat_kv, r) || r->seen != 31u) {
+            rc = WR_ERR_JSON;
+            break;
+        }
+        crc = wr_crc32(crc, (const uint8_t *)r->buf, len);
+        if (rows) rows[i] = r->ch;
+    }
+    if (rc == WR_OK && !verify_crc_trailer(fp, r->buf, sizeof(r->buf), crc))
+        rc = WR_ERR_JSON;
+    wr_free(hal, r);
+    if (rc == WR_OK && cb && rows) {
+        for (int32_t i = 0; i < h.rows; ++i) {
+            if (!cb(&rows[i], ctx)) { rc = WR_ERR_ABORTED; break; }
+        }
+    }
+    wr_free(hal, rows);
+    return rc;
+}
+
 wr_err_t wr_store_load_catalog(wr_client_t *c, const wr_book_t *book,
                                wr_chapter_cb cb, void *ctx) {
     if (!c) return WR_ERR_INVALID_ARG;
@@ -1097,11 +1197,7 @@ wr_err_t wr_store_load_catalog(wr_client_t *c, const wr_book_t *book,
         FILE *fp = fopen(candidates[i], "rb");
         if (!fp) continue;
         if (io) setvbuf(fp, io, _IOFBF, 8192);
-        last = wr_store_read_catalog_fp(fp, NULL, NULL);
-        if (last == WR_OK && cb) {
-            if (fseek(fp, 0, SEEK_SET) == 0) last = wr_store_read_catalog_fp(fp, cb, ctx);
-            else last = WR_ERR_STORAGE;
-        }
+        last = load_catalog_single_pass(fp, &c->hal, cb, ctx);
         fclose(fp);
         if (last == WR_OK || last == WR_ERR_ABORTED) break;
     }

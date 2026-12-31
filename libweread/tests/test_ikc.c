@@ -2447,6 +2447,80 @@ static void test_p2_1_batch_ex_corrupt_ikb_standalone_isolation(void) {
     ASSERT_EQ_INT(rm_rf(root), 0);
 }
 
+static void test_batch_sparse_txt_2428_dir_index_and_error_fallback(void) {
+    char root[] = "/tmp/wr_ikc_sparse2428_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    ikc_mock_t mock = { .network_off = false };
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = ikc_mock_http,
+        .now_ms = ikc_mock_now_ms, .random_bytes = ikc_mock_random
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    wr_session_t sess = { .vid = "77009", .access_token = "tok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+
+    wr_book_t book = {
+        .book_id = "CB_sparse_txt_2428",
+        .title   = "稀疏长篇TXT",
+        .version = 0,
+        .format  = WR_FORMAT_TXT
+    };
+
+    const size_t N = 2428u;
+    int32_t *uids = (int32_t *)malloc(N * sizeof(int32_t));
+    wr_ikc_chapter_status_t *st = (wr_ikc_chapter_status_t *)malloc(N * sizeof(*st));
+    ASSERT_TRUE(uids != NULL && st != NULL);
+    for (size_t i = 0u; i < N; ++i) uids[i] = (int32_t)(i + 1u);
+
+    /* Materialize uid=2 as standalone 2t.ikc and uid=512 as raw 512t.wrz */
+    char p2[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_store_chapter_path(c, &book, 2, "ikc", p2, sizeof(p2)), WR_OK);
+    ASSERT_TRUE(write_verbatim_standalone_ikc(p2, 2, "第二章正文", strlen("第二章正文")));
+
+    wr_chapter_t ch512 = { .chapter_uid = 512, .chapter_idx = 512, .title = "第512章" };
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &book, &ch512), WR_OK);
+    mock.network_off = true;
+
+    wr_ikb_batch_stats_t bstats = {0};
+    wr_ikb_batch_report_t brep = {0};
+    ASSERT_EQ_INT(wr_ikb_resolve_chapters_batch_ex(c, &book, uids, N, NULL, st, &bstats, &brep),
+                  WR_OK);
+    ASSERT_EQ_INT(bstats.standalone_ikc_checks, 2428);
+    ASSERT_EQ_INT(brep.standalone_resolved, 1);
+    ASSERT_EQ_INT(st[0].source, WR_IKC_MISSING);
+    ASSERT_EQ_INT(st[0].err, WR_OK);
+    ASSERT_EQ_INT(st[1].source, WR_IKC_SRC_IKC);
+    ASSERT_EQ_INT(st[1].err, WR_OK);
+    ASSERT_EQ_INT(st[511].source, WR_IKC_PENDING_WRZ);
+    ASSERT_EQ_INT(st[511].err, WR_OK);
+    ASSERT_EQ_INT(st[2427].source, WR_IKC_MISSING);
+    ASSERT_EQ_INT(st[2427].err, WR_OK);
+
+    /* Non-directory file at bucket "1" must trigger fallback and surface WR_ERR_STORAGE for bucket 1 UIDs */
+    char b1[WR_PATH_CAP];
+    ASSERT_EQ_INT(wr_store_version_dir(c, &book, b1, sizeof(b1)), WR_OK);
+    strncat(b1, "/chapters/1", sizeof(b1) - strlen(b1) - 1u);
+    write_stub_file(b1, "not_a_dir");
+
+    memset(&bstats, 0, sizeof(bstats));
+    memset(&brep, 0, sizeof(brep));
+    ASSERT_EQ_INT(wr_ikb_resolve_chapters_batch_ex(c, &book, uids, N, NULL, st, &bstats, &brep),
+                  WR_OK);
+    ASSERT_EQ_INT(st[1].source, WR_IKC_SRC_IKC);
+    ASSERT_EQ_INT(st[255].source, WR_IKC_MISSING);
+    ASSERT_EQ_INT(st[255].err, WR_ERR_STORAGE); /* uid=256 -> bucket 1 -> ENOTDIR */
+    ASSERT_EQ_INT(st[511].source, WR_IKC_PENDING_WRZ);
+    ASSERT_EQ_INT(st[511].err, WR_OK);
+
+    free(st);
+    free(uids);
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
 int main(void) {
     RUN_TEST(test_store_ikc_ikb_inventory_and_cleanup);
     RUN_TEST(test_wrz_unpack_mapping_and_utf16_equivalence);
@@ -2462,6 +2536,7 @@ int main(void) {
     RUN_TEST(test_batch_crc_io_errors_and_atomic_replace);
     RUN_TEST(test_p1_2_ikb_utf16_conversion_restart_and_retry);
     RUN_TEST(test_p2_1_batch_ex_corrupt_ikb_standalone_isolation);
+    RUN_TEST(test_batch_sparse_txt_2428_dir_index_and_error_fallback);
 
     printf("\nSummary: %d/%d ikc/ikb tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? 0 : 1;

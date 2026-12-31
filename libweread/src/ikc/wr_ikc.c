@@ -1861,6 +1861,242 @@ static void reset_batch_output_on_error(wr_ikc_chapter_status_t *out_status,
     }
 }
 
+#define CH_IDX_HAS_IKC  0x01u
+#define CH_IDX_HAS_WRC  0x02u
+#define CH_IDX_HAS_WRZ  0x04u
+
+typedef struct {
+    int32_t uid;
+    uint8_t flags;
+} ch_dir_entry_t;
+
+typedef struct {
+    bool            valid;
+    bool            dir_absent;
+    ch_dir_entry_t *entries;
+    size_t          count;
+    size_t          cap;
+} ch_dir_index_t;
+
+static void ch_dir_index_free(const wr_hal_t *hal, ch_dir_index_t *idx) {
+    if (!idx) return;
+    wr_free(hal, idx->entries);
+    idx->entries    = NULL;
+    idx->count      = 0u;
+    idx->cap        = 0u;
+    idx->valid      = false;
+    idx->dir_absent = false;
+}
+
+static bool ch_dir_parse_bucket(const char *name, long *bucket_out) {
+    if (!name || name[0] < '0' || name[0] > '9') return false;
+    if (name[0] == '0' && name[1] != '\0') return false;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(name, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v < 0L) return false;
+    *bucket_out = v;
+    return true;
+}
+
+static bool ch_dir_parse_file(const char *name, bool expect_txt, long expected_bucket,
+                              int32_t *uid_out, uint8_t *flag_out) {
+    if (!name || name[0] < '0' || name[0] > '9') return false;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(name, &end, 10);
+    if (errno != 0 || end == name || v < 0L || v > INT32_MAX) return false;
+    if (name[0] == '0' && end != name + 1) return false;
+    if (v / 256L != expected_bucket) return false;
+
+    uint8_t flag = 0u;
+    if (expect_txt) {
+        if (strcmp(end, "t.ikc") == 0)      flag = CH_IDX_HAS_IKC;
+        else if (strcmp(end, "t.wrc") == 0) flag = CH_IDX_HAS_WRC;
+        else if (strcmp(end, "t.wrz") == 0) flag = CH_IDX_HAS_WRZ;
+        else return false;
+    } else {
+        if (strcmp(end, ".ikc") == 0)      flag = CH_IDX_HAS_IKC;
+        else if (strcmp(end, ".wrc") == 0) flag = CH_IDX_HAS_WRC;
+        else if (strcmp(end, ".wrz") == 0) flag = CH_IDX_HAS_WRZ;
+        else return false;
+    }
+    *uid_out  = (int32_t)v;
+    *flag_out = flag;
+    return true;
+}
+
+static bool ch_dir_index_push(const wr_hal_t *hal, ch_dir_index_t *idx,
+                              int32_t uid, uint8_t flag) {
+    if (idx->count >= idx->cap) {
+        size_t ncap = (idx->cap == 0u) ? 32u : (idx->cap * 2u);
+        if (ncap > SIZE_MAX / sizeof(ch_dir_entry_t)) return false;
+        ch_dir_entry_t *ne = (ch_dir_entry_t *)wr_alloc(hal, ncap * sizeof(*ne));
+        if (!ne) return false;
+        if (idx->count > 0u) {
+            memcpy(ne, idx->entries, idx->count * sizeof(*ne));
+        }
+        wr_free(hal, idx->entries);
+        idx->entries = ne;
+        idx->cap     = ncap;
+    }
+    idx->entries[idx->count].uid   = uid;
+    idx->entries[idx->count].flags = flag;
+    idx->count++;
+    return true;
+}
+
+static void heapsort_ch_dir_entries(ch_dir_entry_t *a, size_t n) {
+    if (n < 2u) return;
+    for (size_t start = n / 2u; start > 0u; ) {
+        start--;
+        size_t root = start;
+        while (root * 2u + 1u < n) {
+            size_t child = root * 2u + 1u;
+            if (child + 1u < n && a[child].uid < a[child + 1u].uid) {
+                child++;
+            }
+            if (a[root].uid < a[child].uid) {
+                ch_dir_entry_t tmp = a[root];
+                a[root]  = a[child];
+                a[child] = tmp;
+                root = child;
+            } else {
+                break;
+            }
+        }
+    }
+    for (size_t end = n - 1u; end > 0u; --end) {
+        ch_dir_entry_t tmp = a[end];
+        a[end] = a[0];
+        a[0]   = tmp;
+        size_t root = 0u;
+        while (root * 2u + 1u < end) {
+            size_t child = root * 2u + 1u;
+            if (child + 1u < end && a[child].uid < a[child + 1u].uid) {
+                child++;
+            }
+            if (a[root].uid < a[child].uid) {
+                ch_dir_entry_t tmp2 = a[root];
+                a[root]  = a[child];
+                a[child] = tmp2;
+                root = child;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+static uint8_t ch_dir_index_flags(const ch_dir_index_t *idx, int32_t uid) {
+    if (!idx || !idx->valid || idx->count == 0u) return 0u;
+    size_t lo = 0u;
+    size_t hi = idx->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        if (idx->entries[mid].uid < uid) {
+            lo = mid + 1u;
+        } else if (idx->entries[mid].uid > uid) {
+            hi = mid;
+        } else {
+            return idx->entries[mid].flags;
+        }
+    }
+    return 0u;
+}
+
+typedef struct {
+    char cdir[WR_PATH_CAP];
+    char bpath[WR_PATH_CAP];
+} ch_dir_scan_paths_t;
+
+static void build_chapter_dir_index(wr_client_t *client, const wr_book_t *book,
+                                    ch_dir_index_t *idx) {
+    memset(idx, 0, sizeof(*idx));
+    const wr_hal_t *hal = &client->hal;
+
+    ch_dir_scan_paths_t *sp = (ch_dir_scan_paths_t *)wr_alloc(hal, sizeof(*sp));
+    if (!sp) return;
+
+    if (wr_store_version_dir(client, book, sp->cdir, sizeof(sp->cdir)) != WR_OK) {
+        wr_free(hal, sp);
+        return;
+    }
+    size_t vlen = strlen(sp->cdir);
+    /* Guarantee wr_store_chapter_path("<vdir>/chapters/<bucket>/<uid>t.<ext>") fits in WR_PATH_CAP */
+    if (vlen + 48u >= WR_PATH_CAP) {
+        wr_free(hal, sp);
+        return;
+    }
+    memcpy(sp->cdir + vlen, "/chapters", 10u);
+
+    DIR *root = opendir(sp->cdir);
+    if (!root) {
+        if (errno == ENOENT) {
+            idx->valid      = true;
+            idx->dir_absent = true;
+        }
+        wr_free(hal, sp);
+        return;
+    }
+
+    bool expect_txt = (book->format == WR_FORMAT_TXT);
+    bool ok = true;
+    struct dirent *bde;
+    while ((bde = readdir(root)) != NULL) {
+        if (bde->d_name[0] == '.') continue;
+        long bucket = -1L;
+        if (!ch_dir_parse_bucket(bde->d_name, &bucket)) continue;
+        int bn = snprintf(sp->bpath, sizeof(sp->bpath), "%s/%s", sp->cdir, bde->d_name);
+        if (bn <= 0 || (size_t)bn >= sizeof(sp->bpath)) {
+            ok = false;
+            break;
+        }
+        DIR *bdir = opendir(sp->bpath);
+        if (!bdir) {
+            if (errno != ENOENT) {
+                /* Preserve exact non-ENOENT error propagation by falling back to per-UID stat(). */
+                ok = false;
+                break;
+            }
+            continue;
+        }
+        struct dirent *fde;
+        while ((fde = readdir(bdir)) != NULL) {
+            int32_t uid = -1;
+            uint8_t flag = 0u;
+            if (!ch_dir_parse_file(fde->d_name, expect_txt, bucket, &uid, &flag)) continue;
+            if (!ch_dir_index_push(hal, idx, uid, flag)) {
+                ok = false;
+                break;
+            }
+        }
+        closedir(bdir);
+        if (!ok) break;
+    }
+    closedir(root);
+    wr_free(hal, sp);
+
+    if (!ok) {
+        ch_dir_index_free(hal, idx);
+        return;
+    }
+
+    if (idx->count > 1u) {
+        heapsort_ch_dir_entries(idx->entries, idx->count);
+        size_t w = 0u;
+        for (size_t r = 0u; r < idx->count; ++r) {
+            if (w > 0u && idx->entries[w - 1u].uid == idx->entries[r].uid) {
+                idx->entries[w - 1u].flags |= idx->entries[r].flags;
+            } else {
+                idx->entries[w++] = idx->entries[r];
+            }
+        }
+        idx->count = w;
+    }
+    idx->valid = true;
+}
+
 static wr_err_t resolve_chapters_batch_impl(wr_client_t *client, const wr_book_t *book,
                                             const int32_t *uids, size_t count,
                                             const ikb_io_t *book_ikb_io_override,
@@ -1945,13 +2181,24 @@ static wr_err_t resolve_chapters_batch_impl(wr_client_t *client, const wr_book_t
     memset(&report, 0, sizeof(report));
     wr_err_t rc = WR_OK;
 
+    /* Pre-index <vdir>/chapters/ once so large catalogs (1,000+ chapters) avoid
+     * O(3*N) blind stat() syscalls on missing .ikc/.wrc/.wrz files. */
+    ch_dir_index_t dir_idx;
+    memset(&dir_idx, 0, sizeof(dir_idx));
+    if (count >= 8u) {
+        build_chapter_dir_index(client, &bw->book, &dir_idx);
+    }
+
     /* 1. Standalone <uid>[t].ikc (highest priority, §2.2 step 1) */
     for (size_t i = 0u; i < count; ++i) {
+        bw->stats.standalone_ikc_checks++;
+        if (dir_idx.valid && (ch_dir_index_flags(&dir_idx, uids[i]) & CH_IDX_HAS_IKC) == 0u) {
+            continue;
+        }
         rc = wr_store_chapter_path(client, &bw->book, uids[i], "ikc",
                                    bw->path, sizeof(bw->path));
         if (rc != WR_OK) goto fail;
 
-        bw->stats.standalone_ikc_checks++;
         if (stat(bw->path, &bw->st) == 0) {
             if (!S_ISREG(bw->st.st_mode)) {
                 prov[i].err = WR_ERR_STORAGE;
@@ -2139,44 +2386,53 @@ static wr_err_t resolve_chapters_batch_impl(wr_client_t *client, const wr_book_t
     }
 
     /* 4 & 5. Per-UID legacy <uid>[t].wrc and raw <uid>[t].wrz (§2.2 steps 4–5) */
-    if (unresolved > 0u) {
+    if (unresolved > 0u && !(dir_idx.valid && dir_idx.dir_absent)) {
         for (size_t i = 0u; i < count && unresolved > 0u; ++i) {
             if (resolved[i] != 0u) continue;
 
-            rc = wr_store_chapter_path(client, &bw->book, uids[i], "wrc",
-                                       bw->path, sizeof(bw->path));
-            if (rc != WR_OK) goto fail;
-            if (stat(bw->path, &bw->st) == 0) {
-                wr_err_t wrc_rc = fast_probe_wrc(bw->path);
-                prov[i].source = (wrc_rc == WR_OK) ? WR_IKC_PENDING_WRC : WR_IKC_MISSING;
-                prov[i].err    = wrc_rc;
-                resolved[i]    = 1u;
-                unresolved--;
-                continue;
-            } else if (errno != ENOENT) {
-                prov[i].source = WR_IKC_MISSING;
-                prov[i].err    = WR_ERR_STORAGE;
-                resolved[i]    = 1u;
-                unresolved--;
-                continue;
+            uint8_t dflags = dir_idx.valid
+                           ? ch_dir_index_flags(&dir_idx, uids[i])
+                           : (uint8_t)(CH_IDX_HAS_WRC | CH_IDX_HAS_WRZ);
+            if ((dflags & (CH_IDX_HAS_WRC | CH_IDX_HAS_WRZ)) == 0u) continue;
+
+            if ((dflags & CH_IDX_HAS_WRC) != 0u) {
+                rc = wr_store_chapter_path(client, &bw->book, uids[i], "wrc",
+                                           bw->path, sizeof(bw->path));
+                if (rc != WR_OK) goto fail;
+                if (stat(bw->path, &bw->st) == 0) {
+                    wr_err_t wrc_rc = fast_probe_wrc(bw->path);
+                    prov[i].source = (wrc_rc == WR_OK) ? WR_IKC_PENDING_WRC : WR_IKC_MISSING;
+                    prov[i].err    = wrc_rc;
+                    resolved[i]    = 1u;
+                    unresolved--;
+                    continue;
+                } else if (errno != ENOENT) {
+                    prov[i].source = WR_IKC_MISSING;
+                    prov[i].err    = WR_ERR_STORAGE;
+                    resolved[i]    = 1u;
+                    unresolved--;
+                    continue;
+                }
             }
 
-            rc = wr_store_chapter_path(client, &bw->book, uids[i], "wrz",
-                                       bw->path, sizeof(bw->path));
-            if (rc != WR_OK) goto fail;
-            if (stat(bw->path, &bw->st) == 0) {
-                wr_err_t wrz_rc = fast_probe_wrz(bw->path, bw->book.format, uids[i]);
-                prov[i].source = (wrz_rc == WR_OK) ? WR_IKC_PENDING_WRZ : WR_IKC_MISSING;
-                prov[i].err    = wrz_rc;
-                resolved[i]    = 1u;
-                unresolved--;
-                continue;
-            } else if (errno != ENOENT) {
-                prov[i].source = WR_IKC_MISSING;
-                prov[i].err    = WR_ERR_STORAGE;
-                resolved[i]    = 1u;
-                unresolved--;
-                continue;
+            if ((dflags & CH_IDX_HAS_WRZ) != 0u) {
+                rc = wr_store_chapter_path(client, &bw->book, uids[i], "wrz",
+                                           bw->path, sizeof(bw->path));
+                if (rc != WR_OK) goto fail;
+                if (stat(bw->path, &bw->st) == 0) {
+                    wr_err_t wrz_rc = fast_probe_wrz(bw->path, bw->book.format, uids[i]);
+                    prov[i].source = (wrz_rc == WR_OK) ? WR_IKC_PENDING_WRZ : WR_IKC_MISSING;
+                    prov[i].err    = wrz_rc;
+                    resolved[i]    = 1u;
+                    unresolved--;
+                    continue;
+                } else if (errno != ENOENT) {
+                    prov[i].source = WR_IKC_MISSING;
+                    prov[i].err    = WR_ERR_STORAGE;
+                    resolved[i]    = 1u;
+                    unresolved--;
+                    continue;
+                }
             }
         }
     }
@@ -2186,6 +2442,7 @@ static wr_err_t resolve_chapters_batch_impl(wr_client_t *client, const wr_book_t
     if (out_stats) *out_stats = bw->stats;
     if (out_report) *out_report = report;
 
+    ch_dir_index_free(hal, &dir_idx);
     wr_free(hal, sorted);
     wr_free(hal, resolved);
     wr_free(hal, prov);
@@ -2196,6 +2453,7 @@ fail:
     reset_batch_output_on_error(out_status, uids, count, rc);
     if (out_stats) *out_stats = bw->stats;
     if (out_report) *out_report = report;
+    ch_dir_index_free(hal, &dir_idx);
     wr_free(hal, sorted);
     wr_free(hal, resolved);
     wr_free(hal, prov);
@@ -3183,59 +3441,108 @@ static wr_err_t recover_single_dir(const char *dir_path, uint32_t depth,
     if (!dir) return WR_ERR_STORAGE;
 
     bool mutated = false;
+    bool saw_bak = false;
     struct dirent *de;
 
-    /* Pass 1: process ONLY *.ikc.tmp and *.ikb.tmp first, validating base_p when present */
-    while ((de = readdir(dir)) != NULL) {
-        const char *name = de->d_name;
-        size_t nlen = strlen(name);
-        bool is_ikb_tmp = has_inkbook_aux_suffix(name, nlen, ".ikb.tmp");
-        bool is_ikc_tmp = has_inkbook_aux_suffix(name, nlen, ".ikc.tmp");
-        if (!is_ikb_tmp && !is_ikc_tmp) continue;
-
-        char *tmp_p  = alloc_child_path(dir_path, name, nlen);
-        char *base_p = alloc_child_path(dir_path, name, nlen - 4u);
-        if (!tmp_p || !base_p) {
-            free(tmp_p);
-            free(base_p);
-            closedir(dir);
-            return WR_ERR_NOMEM;
-        }
-        if (stat(tmp_p, st_buf) == 0 && S_ISREG(st_buf->st_mode)) {
-            bool base_exists = (stat(base_p, st_buf) == 0);
-            bool base_valid  = base_exists && S_ISREG(st_buf->st_mode) &&
-                               validate_tmp_inkbook_artifact(base_p, is_ikb_tmp);
-            if (!base_valid && validate_tmp_inkbook_artifact(tmp_p, is_ikb_tmp)) {
-                if (base_exists) {
-                    (void)remove(base_p);
-                }
-                if (rename(tmp_p, base_p) == 0) {
-                    stats->tmp_published++;
-                    mutated = true;
-                }
-            } else {
-                if (remove(tmp_p) == 0) {
-                    stats->tmp_removed++;
-                    mutated = true;
-                }
-            }
-        }
-        free(tmp_p);
-        free(base_p);
-    }
-    closedir(dir);
-
-    /* Pass 2: process ONLY *.ikc.bak and *.ikb.bak + queue child directories */
-    dir = opendir(dir_path);
-    if (!dir) return WR_ERR_STORAGE;
+    /* Pass 1: publish/clean *.ikc.tmp & *.ikb.tmp first, record whether any
+     * *.ikc.bak / *.ikb.bak exist, and enqueue child directories using d_type
+     * when available so regular files never trigger redundant stat() syscalls. */
     while ((de = readdir(dir)) != NULL) {
         const char *name = de->d_name;
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
         size_t nlen = strlen(name);
+        bool is_ikb_tmp = has_inkbook_aux_suffix(name, nlen, ".ikb.tmp");
+        bool is_ikc_tmp = has_inkbook_aux_suffix(name, nlen, ".ikc.tmp");
+        if (is_ikb_tmp || is_ikc_tmp) {
+            char *tmp_p  = alloc_child_path(dir_path, name, nlen);
+            char *base_p = alloc_child_path(dir_path, name, nlen - 4u);
+            if (!tmp_p || !base_p) {
+                free(tmp_p);
+                free(base_p);
+                closedir(dir);
+                return WR_ERR_NOMEM;
+            }
+            if (stat(tmp_p, st_buf) == 0 && S_ISREG(st_buf->st_mode)) {
+                bool base_exists = (stat(base_p, st_buf) == 0);
+                bool base_valid  = base_exists && S_ISREG(st_buf->st_mode) &&
+                                   validate_tmp_inkbook_artifact(base_p, is_ikb_tmp);
+                if (!base_valid && validate_tmp_inkbook_artifact(tmp_p, is_ikb_tmp)) {
+                    if (base_exists) {
+                        (void)remove(base_p);
+                    }
+                    if (rename(tmp_p, base_p) == 0) {
+                        stats->tmp_published++;
+                        mutated = true;
+                    }
+                } else {
+                    if (remove(tmp_p) == 0) {
+                        stats->tmp_removed++;
+                        mutated = true;
+                    }
+                }
+            }
+            free(tmp_p);
+            free(base_p);
+            continue;
+        }
 
-        bool is_ikb_bak = has_inkbook_aux_suffix(name, nlen, ".ikb.bak");
-        bool is_ikc_bak = has_inkbook_aux_suffix(name, nlen, ".ikc.bak");
-        if (is_ikb_bak || is_ikc_bak) {
+        if (has_inkbook_aux_suffix(name, nlen, ".ikb.bak") ||
+            has_inkbook_aux_suffix(name, nlen, ".ikc.bak")) {
+            saw_bak = true;
+            continue;
+        }
+
+        if (depth < WR_RECOVER_MAX_DEPTH) {
+            bool is_dir = false;
+            bool need_stat = true;
+#if defined(DT_DIR) && defined(DT_UNKNOWN)
+            if (de->d_type == DT_DIR) {
+                is_dir    = true;
+                need_stat = false;
+            } else if (de->d_type != DT_UNKNOWN) {
+                need_stat = false;
+            }
+#endif
+            if (is_dir || need_stat) {
+                char *child = alloc_child_path(dir_path, name, nlen);
+                if (!child) {
+                    closedir(dir);
+                    return WR_ERR_NOMEM;
+                }
+                if (need_stat) {
+#ifndef ESP_PLATFORM
+                    int s_rc = lstat(child, st_buf);
+#else
+                    int s_rc = stat(child, st_buf);
+#endif
+                    is_dir = (s_rc == 0 && S_ISDIR(st_buf->st_mode));
+                }
+                if (is_dir) {
+                    wr_err_t qrc = enqueue_dir(q_head, q_tail, child, depth + 1u);
+                    if (qrc != WR_OK) {
+                        free(child);
+                        closedir(dir);
+                        return qrc;
+                    }
+                }
+                free(child);
+            }
+        }
+    }
+    closedir(dir);
+
+    /* Pass 2: ONLY if Pass 1 observed *.ikc.bak or *.ikb.bak, process them now
+     * (after all .tmp files in this directory have been published/cleaned). */
+    if (saw_bak) {
+        dir = opendir(dir_path);
+        if (!dir) return WR_ERR_STORAGE;
+        while ((de = readdir(dir)) != NULL) {
+            const char *name = de->d_name;
+            size_t nlen = strlen(name);
+            bool is_ikb_bak = has_inkbook_aux_suffix(name, nlen, ".ikb.bak");
+            bool is_ikc_bak = has_inkbook_aux_suffix(name, nlen, ".ikc.bak");
+            if (!is_ikb_bak && !is_ikc_bak) continue;
+
             char *bak_p  = alloc_child_path(dir_path, name, nlen);
             char *base_p = alloc_child_path(dir_path, name, nlen - 4u);
             if (!bak_p || !base_p) {
@@ -3270,32 +3577,9 @@ static wr_err_t recover_single_dir(const char *dir_path, uint32_t depth,
             }
             free(bak_p);
             free(base_p);
-            continue;
         }
-
-        if (depth < WR_RECOVER_MAX_DEPTH) {
-            char *child = alloc_child_path(dir_path, name, nlen);
-            if (!child) {
-                closedir(dir);
-                return WR_ERR_NOMEM;
-            }
-#ifndef ESP_PLATFORM
-            int s_rc = lstat(child, st_buf);
-#else
-            int s_rc = stat(child, st_buf);
-#endif
-            if (s_rc == 0 && S_ISDIR(st_buf->st_mode)) {
-                wr_err_t qrc = enqueue_dir(q_head, q_tail, child, depth + 1u);
-                if (qrc != WR_OK) {
-                    free(child);
-                    closedir(dir);
-                    return qrc;
-                }
-            }
-            free(child);
-        }
+        closedir(dir);
     }
-    closedir(dir);
 
     if (mutated) {
 #ifndef ESP_PLATFORM
