@@ -121,23 +121,26 @@ static void append_zip_entry(wr_buf_t *zip,
                              bool use_deflate,
                              bool use_dd,
                              const char *pwd) {
-    uint8_t comp_buf[8192];
+    uint8_t *comp_buf = NULL;
     const uint8_t *payload = plain;
     size_t payload_len = plain_len;
 
     if (use_deflate) {
+        uLongf bound = compressBound((uLong)plain_len) + 64u;
+        comp_buf = (uint8_t *)malloc(bound);
+        if (!comp_buf) abort();
         z_stream s;
         memset(&s, 0, sizeof(s));
         deflateInit2(&s, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY);
         s.next_in = (Bytef *)plain;
         s.avail_in = (uInt)plain_len;
         s.next_out = comp_buf;
-        s.avail_out = (uInt)sizeof(comp_buf);
+        s.avail_out = (uInt)bound;
         int zrc = deflate(&s, Z_FINISH);
         deflateEnd(&s);
         if (zrc != Z_STREAM_END) abort();
         payload = comp_buf;
-        payload_len = sizeof(comp_buf) - s.avail_out;
+        payload_len = bound - s.avail_out;
     }
 
     uint32_t crc = (uint32_t)crc32(0L, plain, (uInt)plain_len);
@@ -184,6 +187,7 @@ static void append_zip_entry(wr_buf_t *zip,
         wr_le32(dd + 12, (uint32_t)plain_len);
         wr_buf_append(zip, dd, sizeof(dd));
     }
+    free(comp_buf);
 }
 
 static void append_tar_entry(wr_buf_t *tar, const char *name, const uint8_t *data, size_t len) {
@@ -446,6 +450,26 @@ static bool on_test_entry(const char *name, const uint8_t *data, size_t len, voi
     return true;
 }
 
+typedef struct {
+    int count;
+    wr_buf_t main_body;
+    char tail_content[64];
+} large_archive_cap_t;
+
+static bool on_large_test_entry(const char *name, const uint8_t *data, size_t len, void *ctx) {
+    large_archive_cap_t *c = (large_archive_cap_t *)ctx;
+    c->count++;
+    if (strcmp(name, "ch27.xhtml") == 0) {
+        return wr_buf_append(&c->main_body, data, len);
+    }
+    if (strcmp(name, "tail.txt") == 0) {
+        size_t n = (len < sizeof(c->tail_content) - 1u) ? len : (sizeof(c->tail_content) - 1u);
+        memcpy(c->tail_content, data, n);
+        c->tail_content[n] = '\0';
+    }
+    return true;
+}
+
 static void test_zip_and_tar_archives(void) {
     const char *pwd = "SecretZipPwd#42";
     const char *info = "meta=1";
@@ -503,6 +527,86 @@ static void test_zip_and_tar_archives(void) {
     ASSERT_EQ_INT(cap.count, 2);
     ASSERT_EQ_STR(cap.last_name, "99_1.txt");
     wr_buf_free(&tar);
+
+    /* Variant D: large (> 32 KiB LZ dict wrap) encrypted multi-entry ZIPs.
+     * Exercises streaming ZipCrypto + DEFLATE across multiple 32 KiB dictionary
+     * wraps (both explicit sizes and bit-3 Data Descriptors) plus RLE expansion. */
+    {
+        const size_t n_rand = 70000u;
+        uint8_t *big_rand = (uint8_t *)malloc(n_rand);
+        ASSERT_TRUE(big_rand != NULL);
+        uint32_t st = 0x13579BDFu;
+        for (size_t i = 0; i < n_rand; ++i) {
+            if ((i % 72u) == 0u) big_rand[i] = '\n';
+            else {
+                st = st * 1664525u + 1013904223u;
+                big_rand[i] = (uint8_t)('a' + ((st >> 24) % 26u));
+            }
+        }
+
+        const size_t n_rle = 98304u; /* 3x 32 KiB dictionary, compresses to < 512 B */
+        uint8_t *big_rle = (uint8_t *)malloc(n_rle);
+        ASSERT_TRUE(big_rle != NULL);
+        for (size_t i = 0; i < n_rle; ++i) {
+            big_rle[i] = (uint8_t)("0123456789ABCDEF"[i & 15u]);
+        }
+
+        const uint8_t *payloads[2] = { big_rand, big_rle };
+        const size_t   lens[2]     = { n_rand,   n_rle   };
+        const char    *tail_txt    = "tail-entry-ok";
+
+        for (int p = 0; p < 2; ++p) {
+            for (int use_dd = 0; use_dd <= 1; ++use_dd) {
+                for (int enc = 0; enc <= 1; ++enc) {
+                    const char *epwd = enc ? pwd : NULL;
+                    wr_buf_t lzip;
+                    wr_buf_init(&lzip, NULL, 256u * 1024u);
+                    append_zip_entry(&lzip, "info.txt", (const uint8_t *)info, strlen(info),
+                                     true, use_dd != 0, epwd);
+                    append_zip_entry(&lzip, "ch27.xhtml", payloads[p], lens[p],
+                                     true, use_dd != 0, epwd);
+                    append_zip_entry(&lzip, "tail.txt", (const uint8_t *)tail_txt, strlen(tail_txt),
+                                     true, use_dd != 0, epwd);
+
+                    large_archive_cap_t lcap;
+                    memset(&lcap, 0, sizeof(lcap));
+                    wr_buf_init(&lcap.main_body, NULL, 256u * 1024u);
+
+                    rc = wr_archive_unpack_zip(NULL, lzip.data, lzip.len,
+                                               (const uint8_t *)epwd, epwd ? strlen(epwd) : 0u,
+                                               on_large_test_entry, &lcap);
+                    ASSERT_EQ_INT(rc, WR_OK);
+                    ASSERT_EQ_INT(lcap.count, 3);
+                    ASSERT_EQ_INT((int)lcap.main_body.len, (int)lens[p]);
+                    ASSERT_TRUE(memcmp(lcap.main_body.data, payloads[p], lens[p]) == 0);
+                    ASSERT_EQ_STR(lcap.tail_content, tail_txt);
+
+                    if (enc) {
+                        /* Wrong password on large encrypted ZIP -> WR_ERR_CRYPTO */
+                        lcap.count = 0;
+                        lcap.main_body.len = 0;
+                        rc = wr_archive_unpack_zip(NULL, lzip.data, lzip.len,
+                                                   (const uint8_t *)"bad_pwd", 7u,
+                                                   on_large_test_entry, &lcap);
+                        ASSERT_EQ_INT(rc, WR_ERR_CRYPTO);
+
+                        /* Truncated large encrypted ZIP -> error (never infinite loop) */
+                        lcap.count = 0;
+                        lcap.main_body.len = 0;
+                        rc = wr_archive_unpack_zip(NULL, lzip.data, lzip.len / 2u,
+                                                   (const uint8_t *)epwd, strlen(epwd),
+                                                   on_large_test_entry, &lcap);
+                        ASSERT_TRUE(rc == WR_ERR_CRYPTO || rc == WR_ERR_ARCHIVE);
+                    }
+
+                    wr_buf_free(&lcap.main_body);
+                    wr_buf_free(&lzip);
+                }
+            }
+        }
+        free(big_rand);
+        free(big_rle);
+    }
 }
 
 /* ============================================================================

@@ -1,6 +1,6 @@
 #include "wr_internal.h"
 
-#ifdef ESP_PLATFORM
+#if defined(ESP_PLATFORM) || defined(WR_ARCHIVE_USE_TINFL)
 #if __has_include(<miniz.h>)
 #include <miniz.h>
 #else
@@ -159,9 +159,9 @@ static bool emit_chunk(zip_output_t *out, const uint8_t *data, size_t n) {
     return true;
 }
 
-#ifdef ESP_PLATFORM
+#if defined(ESP_PLATFORM) || defined(WR_ARCHIVE_USE_TINFL)
 
-/* ESP32-S3 ROM miniz raw DEFLATE streaming decompression */
+/* ESP32 ROM miniz raw DEFLATE streaming decompression */
 static wr_err_t inflate_zip_entry(const wr_hal_t *hal,
                                   const uint8_t *in_ptr,
                                   size_t in_avail,
@@ -179,33 +179,50 @@ static wr_err_t inflate_zip_entry(const wr_hal_t *hal,
     tinfl_init(decomp);
 
     uint8_t dec_chunk[512];
-    size_t src_pos = 0;
+    size_t src_pos = 0;   /* bytes consumed (plain) or decrypted into dec_chunk (encrypted) */
+    size_t dec_ofs = 0;   /* read cursor inside dec_chunk */
+    size_t dec_avail = 0; /* unconsumed decrypted bytes remaining in dec_chunk */
     size_t dict_ofs = 0;
     tinfl_status status = TINFL_STATUS_NEEDS_MORE_INPUT;
 
     while (status > 0) {
         const uint8_t *chunk_ptr = NULL;
-        size_t chunk_len = 0;
-        size_t chunk_start = src_pos;
+        size_t in_bytes = 0;
+        int flags = 0;
 
         if (encrypted) {
-            chunk_len = in_avail - src_pos;
-            if (chunk_len > sizeof(dec_chunk)) chunk_len = sizeof(dec_chunk);
-            for (size_t i = 0; i < chunk_len; ++i) {
-                dec_chunk[i] = wr_zipcrypto_decrypt_byte(zc, in_ptr[src_pos + i]);
+            /* Only decrypt new bytes once dec_chunk is drained so ZipCrypto's
+             * stateful stream cipher never re-decrypts unconsumed bytes after
+             * TINFL_STATUS_HAS_MORE_OUTPUT wraps the 32 KiB LZ dictionary. */
+            if (dec_avail == 0 && src_pos < in_avail) {
+                size_t take = in_avail - src_pos;
+                if (take > sizeof(dec_chunk)) take = sizeof(dec_chunk);
+                for (size_t i = 0; i < take; ++i) {
+                    dec_chunk[i] = wr_zipcrypto_decrypt_byte(zc, in_ptr[src_pos + i]);
+                }
+                src_pos += take;
+                dec_ofs = 0;
+                dec_avail = take;
             }
-            chunk_ptr = dec_chunk;
+            chunk_ptr = dec_chunk + dec_ofs;
+            in_bytes = dec_avail;
+            flags = (src_pos < in_avail) ? TINFL_FLAG_HAS_MORE_INPUT : 0;
         } else {
             chunk_ptr = in_ptr + src_pos;
-            chunk_len = in_avail - src_pos;
+            in_bytes = in_avail - src_pos;
+            flags = 0;
         }
 
-        size_t in_bytes = chunk_len;
         size_t out_bytes = TINFL_LZ_DICT_SIZE - dict_ofs;
-        int flags = (src_pos + chunk_len < in_avail) ? TINFL_FLAG_HAS_MORE_INPUT : 0;
-
         status = tinfl_decompress(decomp, chunk_ptr, &in_bytes,
                                   dict, dict + dict_ofs, &out_bytes, flags);
+
+        if (encrypted) {
+            dec_ofs += in_bytes;
+            dec_avail -= in_bytes;
+        } else {
+            src_pos += in_bytes;
+        }
 
         if (out_bytes > 0) {
             if (!emit_chunk(out_buf, dict + dict_ofs, out_bytes)) {
@@ -216,7 +233,6 @@ static wr_err_t inflate_zip_entry(const wr_hal_t *hal,
             dict_ofs = (dict_ofs + out_bytes) & (TINFL_LZ_DICT_SIZE - 1u);
         }
 
-        src_pos = chunk_start + in_bytes;
         if (status == TINFL_STATUS_DONE) {
             break;
         }
@@ -232,10 +248,20 @@ static wr_err_t inflate_zip_entry(const wr_hal_t *hal,
         }
     }
 
+    size_t consumed = encrypted ? (src_pos - dec_avail) : src_pos;
+    if (status == TINFL_STATUS_DONE) {
+        /* Older ESP32 ROM miniz (v1.15) can leave 1-2 lookahead bytes in
+         * m_bit_buf on TINFL_STATUS_DONE; on v1.16+ m_num_bits < 8 (excess=0). */
+        size_t excess = (size_t)(decomp->m_num_bits >> 3);
+        if (excess <= consumed) {
+            consumed -= excess;
+        }
+    }
+
     wr_free(hal, decomp);
     wr_free(hal, dict);
     if (status != TINFL_STATUS_DONE) return WR_ERR_ARCHIVE;
-    *out_consumed = src_pos;
+    *out_consumed = consumed;
     return WR_OK;
 }
 
@@ -258,29 +284,41 @@ static wr_err_t inflate_zip_entry(const wr_hal_t *hal,
     uint8_t dec_chunk[512];
     uint8_t out_chunk[2048];
     size_t src_pos = 0;
+    size_t dec_ofs = 0;
+    size_t dec_avail = 0;
     int zrc = Z_OK;
 
     while (zrc != Z_STREAM_END) {
-        size_t chunk_start = src_pos;
-        size_t chunk_len = in_avail - src_pos;
-        if (chunk_len == 0) {
-            inflateEnd(&strm);
-            return WR_ERR_ARCHIVE;
-        }
-
         if (encrypted) {
-            if (chunk_len > sizeof(dec_chunk)) chunk_len = sizeof(dec_chunk);
-            for (size_t i = 0; i < chunk_len; ++i) {
-                dec_chunk[i] = wr_zipcrypto_decrypt_byte(zc, in_ptr[src_pos + i]);
+            if (dec_avail == 0) {
+                if (src_pos >= in_avail) {
+                    inflateEnd(&strm);
+                    return WR_ERR_ARCHIVE;
+                }
+                size_t take = in_avail - src_pos;
+                if (take > sizeof(dec_chunk)) take = sizeof(dec_chunk);
+                for (size_t i = 0; i < take; ++i) {
+                    dec_chunk[i] = wr_zipcrypto_decrypt_byte(zc, in_ptr[src_pos + i]);
+                }
+                src_pos += take;
+                dec_ofs = 0;
+                dec_avail = take;
             }
-            strm.next_in = dec_chunk;
-            strm.avail_in = (uInt)chunk_len;
+            strm.next_in = dec_chunk + dec_ofs;
+            strm.avail_in = (uInt)dec_avail;
         } else {
+            if (src_pos >= in_avail) {
+                inflateEnd(&strm);
+                return WR_ERR_ARCHIVE;
+            }
+            size_t chunk_len = in_avail - src_pos;
             if (chunk_len > 65536u) chunk_len = 65536u;
             strm.next_in = (Bytef *)(in_ptr + src_pos);
             strm.avail_in = (uInt)chunk_len;
         }
 
+        uInt in_before = strm.avail_in;
+        size_t total_produced = 0;
         do {
             strm.next_out = out_chunk;
             strm.avail_out = (uInt)sizeof(out_chunk);
@@ -290,27 +328,33 @@ static wr_err_t inflate_zip_entry(const wr_hal_t *hal,
                 return WR_ERR_ARCHIVE;
             }
             size_t produced = sizeof(out_chunk) - strm.avail_out;
+            total_produced += produced;
             if (produced > 0 && !emit_chunk(out_buf, out_chunk, produced)) {
                 inflateEnd(&strm);
                 return WR_ERR_NOMEM;
             }
         } while (strm.avail_out == 0 && zrc != Z_STREAM_END);
 
-        size_t used = chunk_len - strm.avail_in;
-        src_pos = chunk_start + used;
+        size_t used = (size_t)(in_before - strm.avail_in);
+        if (encrypted) {
+            dec_ofs += used;
+            dec_avail -= used;
+        } else {
+            src_pos += used;
+        }
 
-        if (zrc == Z_BUF_ERROR && used == 0) {
+        if (zrc != Z_STREAM_END && used == 0 && total_produced == 0) {
             inflateEnd(&strm);
             return WR_ERR_ARCHIVE;
         }
     }
 
     inflateEnd(&strm);
-    *out_consumed = src_pos;
+    *out_consumed = encrypted ? (src_pos - dec_avail) : src_pos;
     return WR_OK;
 }
 
-#endif /* ESP_PLATFORM */
+#endif /* ESP_PLATFORM || WR_ARCHIVE_USE_TINFL */
 
 wr_err_t wr_archive_stream_zip(const wr_hal_t *hal,
                                const uint8_t *zip_data,
@@ -436,7 +480,7 @@ wr_err_t wr_archive_stream_zip(const wr_hal_t *hal,
                                             encrypted, &zc, &out, &consumed);
             if (out.aborted) return WR_ERR_ABORTED;
             if (out.oversized) return WR_ERR_ARCHIVE;
-            if (rc != WR_OK) return encrypted ? WR_ERR_CRYPTO : rc;
+            if (rc != WR_OK) return (encrypted && rc == WR_ERR_ARCHIVE) ? WR_ERR_CRYPTO : rc;
             pos += consumed;
         } else {
             return WR_ERR_ARCHIVE;

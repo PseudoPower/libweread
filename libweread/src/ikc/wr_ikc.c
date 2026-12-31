@@ -838,9 +838,13 @@ static wr_err_t build_ikc_text_and_tables(ikc_collector_t *c,
     while (ip < raw_len) {
         uint32_t cp = 0u;
         size_t adv = decode_utf8_scalar(raw + ip, raw_len - ip, &cp);
+        bool invalid_utf8 = false;
         if (adv == 0u) {
-            wr_buf_free(out_text);
-            return WR_ERR_ARCHIVE; /* malformed UTF-8 in source chapter */
+            /* Substitute stray invalid UTF-8 byte with U+FFFD rather than failing
+             * the entire chapter (matches sanitize_pool_string). */
+            adv = 1u;
+            cp = 0xFFFDu;
+            invalid_utf8 = true;
         }
 
         /* Flush all events anchored at or before the end of any mid-scalar snap */
@@ -849,8 +853,8 @@ static wr_err_t build_ikc_text_and_tables(ikc_collector_t *c,
             ev_idx++;
         }
 
-        const uint8_t *rep = raw + ip;
-        size_t rep_len = adv;
+        const uint8_t *rep = invalid_utf8 ? k_ufffd : (raw + ip);
+        size_t rep_len = invalid_utf8 ? 3u : adv;
         uint8_t single = 0u;
 
         if (cp == 0x0Au) {

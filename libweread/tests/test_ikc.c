@@ -334,6 +334,8 @@ static wr_err_t ikc_mock_http(void *ctx, const wr_http_req_t *req,
         if (strstr(req->url, "bookType=txt") != NULL) {
             const char *txt = (strstr(req->url, "bookId=CB_crlf14") != NULL)
                             ? "Line1\r\nLine2\r\n"
+                            : (strstr(req->url, "bookId=B_BADUTF8") != NULL)
+                            ? "前缀\xFF\x80中间\xE4\xB8结尾"
                             : "第一段\t文本\r\n第二段📚\xEF\xBF\xBC结尾\r\n";
             wr_buf_t tar;
             wr_buf_init(&tar, NULL, 8192);
@@ -2521,6 +2523,49 @@ static void test_batch_sparse_txt_2428_dir_index_and_error_fallback(void) {
     ASSERT_EQ_INT(rm_rf(root), 0);
 }
 
+static void test_unpack_malformed_utf8_replaces_with_ufffd(void) {
+    char root[] = "/tmp/wr_ikc_badutf8_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+
+    ikc_mock_t mock = {0};
+    wr_hal_t hal = {
+        .ctx = &mock, .http_request = ikc_mock_http,
+        .now_ms = ikc_mock_now_ms, .random_bytes = ikc_mock_random
+    };
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    wr_session_t sess = { .vid = "77001", .access_token = "tok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, root), WR_OK);
+
+    wr_book_t book = {
+        .book_id = "B_BADUTF8", .title = "非法字节测试", .author = "测试",
+        .version = 1, .format = WR_FORMAT_TXT
+    };
+    wr_chapter_t ch = { .chapter_uid = 27, .chapter_idx = 27, .level = 1, .title = "译者记" };
+
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &book, &ch), WR_OK);
+    mock.network_off = true;
+    ASSERT_EQ_INT(wr_raw_chapter_unpack_to_ikc(c, &book, 27), WR_OK);
+
+    wr_ikb_stdio_chapter_t sch;
+    ASSERT_EQ_INT(wr_ikb_open_stdio_chapter(c, &book, 27, NULL, &sch), WR_OK);
+    ASSERT_EQ_INT(sch.source, WR_IKC_SRC_IKC);
+    ikb_alloc_t alloc = { test_malloc_cb, test_free_cb, NULL };
+    void *owner = NULL;
+    ikc_chapter_view_t view;
+    memset(&view, 0, sizeof(view));
+    ASSERT_EQ_INT(ikc_load_meta_and_text(&sch.reader, &alloc, &alloc, &owner, &view), IKB_OK);
+    const char *expected = "前缀\xEF\xBF\xBD\xEF\xBF\xBD中间\xEF\xBF\xBD\xEF\xBF\xBD结尾";
+    ASSERT_EQ_INT((int)view.text_size, (int)strlen(expected));
+    ASSERT_TRUE(memcmp(view.text, expected, view.text_size) == 0);
+    free(owner);
+    wr_ikb_close_stdio_chapter(&sch);
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
 int main(void) {
     RUN_TEST(test_store_ikc_ikb_inventory_and_cleanup);
     RUN_TEST(test_wrz_unpack_mapping_and_utf16_equivalence);
@@ -2537,6 +2582,7 @@ int main(void) {
     RUN_TEST(test_p1_2_ikb_utf16_conversion_restart_and_retry);
     RUN_TEST(test_p2_1_batch_ex_corrupt_ikb_standalone_isolation);
     RUN_TEST(test_batch_sparse_txt_2428_dir_index_and_error_fallback);
+    RUN_TEST(test_unpack_malformed_utf8_replaces_with_ufffd);
 
     printf("\nSummary: %d/%d ikc/ikb tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? 0 : 1;
