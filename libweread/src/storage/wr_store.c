@@ -1097,8 +1097,9 @@ wr_err_t wr_store_load_shelf(wr_client_t *c, wr_book_cb cb, void *ctx) {
     return last;
 }
 
-wr_err_t wr_store_save_catalog(wr_client_t *c, const wr_book_t *book,
-                               const wr_chapter_t *chapters, size_t count) {
+static wr_err_t save_catalog_common(wr_client_t *c, const wr_book_t *book,
+                                    const wr_chapter_t *chapters, size_t count,
+                                    wr_chapter_iter_cb next, void *ctx) {
     if (!c) return WR_ERR_INVALID_ARG;
     path_pair_t *pp = wr_alloc(&c->hal, sizeof(*pp));
     if (!pp) return WR_ERR_NOMEM;
@@ -1113,7 +1114,8 @@ wr_err_t wr_store_save_catalog(wr_client_t *c, const wr_book_t *book,
         } else {
             char *io = wr_alloc(&c->hal, 8192);
             if (io) setvbuf(fp, io, _IOFBF, 8192);
-            rc = wr_store_write_catalog_fp(fp, chapters, count);
+            rc = next ? wr_store_write_catalog_stream(fp, count, next, ctx)
+                      : wr_store_write_catalog_fp(fp, chapters, count);
             if (rc == WR_OK && (fflush(fp) != 0 || fsync(fileno(fp)) != 0)) rc = WR_ERR_STORAGE;
             if (fclose(fp) != 0 && rc == WR_OK) rc = WR_ERR_STORAGE;
             wr_free(&c->hal, io);
@@ -1129,6 +1131,25 @@ wr_err_t wr_store_save_catalog(wr_client_t *c, const wr_book_t *book,
     return rc;
 }
 
+wr_err_t wr_store_save_catalog(wr_client_t *c, const wr_book_t *book,
+                               const wr_chapter_t *chapters, size_t count) {
+    return save_catalog_common(c, book, chapters, count, NULL, NULL);
+}
+
+wr_err_t wr_store_save_catalog_stream(wr_client_t *c, const wr_book_t *book,
+                                      size_t count, wr_chapter_iter_cb next, void *ctx) {
+    if (!next && count > 0) return WR_ERR_INVALID_ARG;
+    return save_catalog_common(c, book, NULL, count, next, ctx);
+}
+
+typedef struct {
+    int32_t chapter_uid;
+    int32_t chapter_idx;
+    int32_t level;
+    bool paid;
+    char title[WR_MAX_TITLE_LEN];
+} cat_row_lite_t;
+
 static wr_err_t load_catalog_single_pass(FILE *fp, const wr_hal_t *hal,
                                          wr_chapter_cb cb, void *ctx) {
     cat_reader_t *r = wr_alloc(hal, sizeof(*r));
@@ -1143,7 +1164,7 @@ static wr_err_t load_catalog_single_pass(FILE *fp, const wr_hal_t *hal,
         wr_free(hal, r);
         return WR_ERR_JSON;
     }
-    wr_chapter_t *rows = NULL;
+    cat_row_lite_t *rows = NULL;
     if (cb && h.rows > 0 && h.rows <= 4096) {
         rows = wr_alloc(hal, (size_t)h.rows * sizeof(*rows));
     }
@@ -1165,16 +1186,28 @@ static wr_err_t load_catalog_single_pass(FILE *fp, const wr_hal_t *hal,
             break;
         }
         crc = wr_crc32(crc, (const uint8_t *)r->buf, len);
-        if (rows) rows[i] = r->ch;
+        if (rows) {
+            rows[i].chapter_uid = r->ch.chapter_uid;
+            rows[i].chapter_idx = r->ch.chapter_idx;
+            rows[i].level       = r->ch.level;
+            rows[i].paid        = r->ch.paid;
+            memcpy(rows[i].title, r->ch.title, sizeof(rows[i].title));
+        }
     }
     if (rc == WR_OK && !verify_crc_trailer(fp, r->buf, sizeof(r->buf), crc))
         rc = WR_ERR_JSON;
-    wr_free(hal, r);
     if (rc == WR_OK && cb && rows) {
         for (int32_t i = 0; i < h.rows; ++i) {
-            if (!cb(&rows[i], ctx)) { rc = WR_ERR_ABORTED; break; }
+            memset(&r->ch, 0, sizeof(r->ch));
+            r->ch.chapter_uid = rows[i].chapter_uid;
+            r->ch.chapter_idx = rows[i].chapter_idx;
+            r->ch.level       = rows[i].level;
+            r->ch.paid        = rows[i].paid;
+            memcpy(r->ch.title, rows[i].title, sizeof(r->ch.title));
+            if (!cb(&r->ch, ctx)) { rc = WR_ERR_ABORTED; break; }
         }
     }
+    wr_free(hal, r);
     wr_free(hal, rows);
     return rc;
 }

@@ -2006,6 +2006,97 @@ static void test_p0_2_shelf_fetch_completeness(void) {
     wr_client_destroy(c);
 }
 
+typedef struct {
+    size_t total;
+    size_t seen;
+    bool   mismatch;
+} large_cat_verify_t;
+
+static bool large_cat_iter(size_t index, wr_chapter_t *out, void *ctx) {
+    large_cat_verify_t *v = (large_cat_verify_t *)ctx;
+    if (index >= v->total) return false;
+    out->chapter_uid = (int32_t)(1000 + index);
+    out->chapter_idx = (int32_t)(index + 1);
+    out->level       = (index % 50 == 0) ? 1 : 2;
+    out->paid        = (index >= 100);
+    snprintf(out->title, sizeof(out->title), "第%u章 末日家园测试", (unsigned)(index + 1));
+    return true;
+}
+
+static bool large_cat_check_cb(const wr_chapter_t *ch, void *ctx) {
+    large_cat_verify_t *v = (large_cat_verify_t *)ctx;
+    size_t i = v->seen;
+    char expect[64];
+    snprintf(expect, sizeof(expect), "第%u章 末日家园测试", (unsigned)(i + 1));
+    if (ch->chapter_uid != (int32_t)(1000 + i) ||
+        ch->chapter_idx != (int32_t)(i + 1) ||
+        ch->level != ((i % 50 == 0) ? 1 : 2) ||
+        ch->paid != (i >= 100) ||
+        strcmp(ch->title, expect) != 0 ||
+        ch->tar[0] != '\0') {
+        v->mismatch = true;
+        return false;
+    }
+    v->seen++;
+    return true;
+}
+
+static void *capped_alloc_fn(void *ctx, size_t size) {
+    size_t *max_single = (size_t *)ctx;
+    if (max_single && *max_single > 0 && size > *max_single) return NULL;
+    return malloc(size);
+}
+
+static void test_store_catalog_stream_large(void) {
+    char tmp[128] = "/tmp/libweread_catstream_XXXXXX";
+    ASSERT_TRUE(mkdtemp(tmp) != NULL);
+
+    size_t alloc_cap = 0; /* unlimited first */
+    wr_hal_t hal;
+    memset(&hal, 0, sizeof(hal));
+    hal.ctx = &alloc_cap;
+    hal.http_request = mock_http;
+    hal.now_ms = mock_now_ms;
+    hal.random_bytes = mock_random;
+    hal.malloc_fn = capped_alloc_fn;
+
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    ASSERT_EQ_INT(wr_client_set_cache_dir(c, tmp), WR_OK);
+    wr_session_t sess = { .vid = "cat_u1", .access_token = "tok" };
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+
+    wr_book_t book = {
+        .book_id = "LARGE3000",
+        .title = "末日家园",
+        .author = "测试作者",
+        .format = WR_FORMAT_TXT,
+        .version = 7,
+        .chapter_size = 3000
+    };
+
+    /* Stream-save 3000 chapters with zero flat wr_chapter_t[] allocation */
+    large_cat_verify_t gen = { .total = 3000, .seen = 0, .mismatch = false };
+    alloc_cap = 64u * 1024u; /* strictly below 3000 * sizeof(wr_chapter_t) = 2.17 MiB */
+    ASSERT_EQ_INT(wr_store_save_catalog_stream(c, &book, 3000, large_cat_iter, &gen), WR_OK);
+
+    /* Single-pass compact load (~624 KiB instead of 2.17 MiB) */
+    alloc_cap = 900u * 1024u;
+    large_cat_verify_t chk1 = { .total = 3000, .seen = 0, .mismatch = false };
+    ASSERT_EQ_INT(wr_store_load_catalog(c, &book, large_cat_check_cb, &chk1), WR_OK);
+    ASSERT_TRUE(!chk1.mismatch);
+    ASSERT_EQ_INT((int)chk1.seen, 3000);
+
+    /* Tight-memory 2-pass fallback load (cap < 64 KiB) */
+    alloc_cap = 64u * 1024u;
+    large_cat_verify_t chk2 = { .total = 3000, .seen = 0, .mismatch = false };
+    ASSERT_EQ_INT(wr_store_load_catalog(c, &book, large_cat_check_cb, &chk2), WR_OK);
+    ASSERT_TRUE(!chk2.mismatch);
+    ASSERT_EQ_INT((int)chk2.seen, 3000);
+
+    wr_client_destroy(c);
+}
+
 int main(void) {
     RUN_TEST(test_sha256_and_anti_replay);
     RUN_TEST(test_base64_and_aes128);
@@ -2022,6 +2113,7 @@ int main(void) {
     RUN_TEST(test_v2_migration_recovery);
     RUN_TEST(test_raw_chapter_wrz);
     RUN_TEST(test_p0_2_shelf_fetch_completeness);
+    RUN_TEST(test_store_catalog_stream_large);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? 0 : 1;

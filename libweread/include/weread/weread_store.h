@@ -63,6 +63,8 @@ wr_err_t wr_store_save_shelf(wr_client_t *client, const wr_book_t *books, size_t
 wr_err_t wr_store_load_shelf(wr_client_t *client, wr_book_cb cb, void *ctx);
 wr_err_t wr_store_save_catalog(wr_client_t *client, const wr_book_t *book,
                                const wr_chapter_t *chapters, size_t count);
+wr_err_t wr_store_save_catalog_stream(wr_client_t *client, const wr_book_t *book,
+                                      size_t count, wr_chapter_iter_cb next, void *ctx);
 wr_err_t wr_store_load_catalog(wr_client_t *client, const wr_book_t *book,
                                wr_chapter_cb cb, void *ctx);
 
