@@ -2642,6 +2642,7 @@ static void test_ranges(void) {
     ASSERT_EQ_INT(r[7].to, view.text_size);
     ASSERT_TRUE(memcmp(view.text + r[7].to - 6, "second", 6) == 0);
     free(owner);
+    owner = NULL;
     wr_ikb_close_stdio_chapter(&sch);
 
     /* Plain text: each character counts, also the ends of lines. */
@@ -2650,10 +2651,15 @@ static void test_ranges(void) {
     ASSERT_EQ_INT(wr_raw_chapter_save(c, &txt, &ch), WR_OK);
     ASSERT_EQ_INT(wr_raw_chapter_unpack_to_ikc(c, &txt, 3), WR_OK);
     ASSERT_EQ_INT(wr_ikb_chapter_ranges(c, &txt, 3, t, 2), WR_OK);
-    ASSERT_EQ_INT(t[0].from, 5);
-    ASSERT_EQ_INT(t[0].to, 9);
-    ASSERT_EQ_INT(t[1].from, 5);
-    ASSERT_EQ_INT(t[1].to, 12);
+    const char *want_txt[] = {"\xF0\x9F\x93\x9A", "\xF0\x9F\x93\x9Atwo"};
+    ASSERT_EQ_INT(wr_ikb_open_stdio_chapter(c, &txt, 3, NULL, &sch), WR_OK);
+    ASSERT_EQ_INT(ikc_load_meta_and_text(&sch.reader, &alloc, &alloc, &owner, &view), IKB_OK);
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_EQ_INT(t[i].to - t[i].from, strlen(want_txt[i]));
+        ASSERT_TRUE(memcmp(view.text + t[i].from, want_txt[i], strlen(want_txt[i])) == 0);
+    }
+    free(owner);
+    wr_ikb_close_stdio_chapter(&sch);
 
     wr_client_destroy(c);
     ASSERT_EQ_INT(rm_rf(root), 0);
