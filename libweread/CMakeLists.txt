@@ -9,6 +9,7 @@ set(WR_CORE_SRCS
     src/api/wr_auth.c
     src/api/wr_shelf.c
     src/api/wr_book.c
+    src/api/wr_notes.c
     src/storage/wr_cache.c
     src/storage/wr_store.c
     src/storage/wr_sync.c

@@ -199,6 +199,17 @@ wr_err_t wr_ikb_chapter_utf16_to_utf8(wr_client_t *client, const wr_book_t *book
                                       int32_t uid, int32_t units,
                                       uint32_t *out_utf8_offset);
 
+/* The ranges of weread_notes.h count the characters of the chapter as it came:
+ * HTML with its tags, or plain text, without a BOM. Turns them into bytes of the
+ * text of its .ikc, for which the .wrz has to be there as well. A place inside a
+ * tag or an entity moves inwards; nothing between the two leaves from == to. */
+typedef struct {
+    int32_t  start, end;
+    uint32_t from, to;
+} wr_range_t;
+wr_err_t wr_ikb_chapter_ranges(wr_client_t *client, const wr_book_t *book, int32_t uid,
+                               wr_range_t *ranges, size_t count);
+
 /* InkBook-scoped recursive startup crash recovery (design.md §6.3):
  * inspects ONLY *.ikc.{tmp,bak} and *.ikb.{tmp,bak}, leaving .wrp.bak,
  * .wrq.bak, .wrt.bak, *.jsonl.bak, and all other files untouched. */

@@ -6,6 +6,7 @@ MVP 功能覆盖：
 - 微信扫码登录（`/wxticket` -> `open.weixin.qq.com` -> `long.open.weixin.qq.com` -> `/login`）与 `refreshToken` 自动续期（透明处理 `HTTP 401` / `-2012`）
 - 书架列举（MCU 友好的两段式 `/shelf/sync?onlyBookid=1` + 分批 `/shelf/syncbook`，以及一次性 `/shelf/sync`）
 - 单书阅读进度查询（`wr_book_get_progress`），保留章节 UID、章内偏移、百分比和更新时间。查询失败不清除调用方记录，只有明确的空数据才表示没有进度。
+- 他人的划线、想法和回复（`weread_notes.h`），只读。`wr_ikb_chapter_ranges` 把服务器的 `range` 换算成 `.ikc` 正文的字节偏移。接口和字段名来自第三方资料，缺少的字段按 0 或空处理。
 - 章节目录获取（`/book/chapterInfos`）
 - EPUB / TXT 章节下载、解密与解包（`encryptkey` Base64 + AES-128-CBC + PKWARE ZipCrypto + DEFLATE / USTAR TAR）
 - 恒定内存流式 XHTML -> UTF-8 纯文本清洗（无需 DOM，不依赖 `libencrypt.so`）

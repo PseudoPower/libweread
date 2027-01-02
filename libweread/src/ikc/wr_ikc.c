@@ -2689,6 +2689,149 @@ wr_err_t wr_ikb_chapter_utf16_to_utf8(wr_client_t *client, const wr_book_t *book
 }
 
 /* ============================================================================
+ * Ranges of the server (characters of the raw chapter) -> bytes of the text
+ * ========================================================================== */
+
+typedef struct {
+    int32_t  at;
+    uint32_t index; /* of the range */
+} range_end_t;
+
+typedef struct {
+    wr_client_t       *client;
+    wr_xhtml_cleaner_t cleaner;
+    wr_range_t        *ranges;
+    range_end_t       *start, *end; /* both in order */
+    size_t             count, starts, ends;
+    bool               plain;
+    int32_t            at;       /* characters so far */
+    int32_t            token;    /* where the entity or character began */
+    uint32_t           units;    /* UTF-16 units of the text so far */
+    uint32_t           theirs;   /* the same as the .ikc was made from */
+    uint32_t           last;     /* units after the last thing to be seen */
+    uint32_t           seen_from, seen_to; /* what the last byte brought */
+    bool               seen;
+} range_work_t;
+
+static uint32_t units_of(const uint8_t *p, size_t n) {
+    uint32_t u = 0u;
+    for (size_t i = 0; i < n; ++i) u += (p[i] & 0xC0u) == 0x80u ? 0u : p[i] >= 0xF0u ? 2u : 1u;
+    return u;
+}
+
+static bool on_range_text(const uint8_t *p, size_t n, void *ctx) {
+    range_work_t *w = (range_work_t *)ctx;
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t u = units_of(p + i, 1u);
+        const bool blank = p[i] == ' ' || p[i] == '\n' || p[i] == '\r' || p[i] == '\t';
+        if (u && !blank && !w->seen) {
+            w->seen = true;
+            w->seen_from = w->units;
+        }
+        w->units += u;
+        if (!blank) w->seen_to = w->units;
+    }
+    return true;
+}
+
+static void settle_ranges(range_work_t *w, int32_t token, int32_t after) {
+    while (w->ends < w->count && w->end[w->ends].at < after) {
+        w->ranges[w->end[w->ends++].index].to = w->last;
+    }
+    while (w->starts < w->count && w->start[w->starts].at <= token) {
+        w->ranges[w->start[w->starts++].index].from = w->seen_from;
+    }
+}
+
+static bool on_range_raw(const uint8_t *p, size_t n, void *ctx) {
+    range_work_t *w = (range_work_t *)ctx;
+    if (w->units != w->theirs) { /* another document of the same chapter */
+        wr_xhtml_cleaner_init(&w->cleaner, on_range_text, w);
+        w->units = w->theirs;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const bool first = (p[i] & 0xC0u) != 0x80u;
+        if (first) {
+            if (w->plain || w->cleaner.state == 0 /* in text */) w->token = w->at;
+            ++w->at;
+            w->seen = false;
+        }
+        if (w->plain ? !on_range_text(p + i, 1u, w) : !wr_xhtml_cleaner_feed(&w->cleaner, p + i, 1u)) return false;
+        if (!w->seen) continue;
+        if (first) settle_ranges(w, w->token, w->at);
+        w->last = w->seen_to;
+    }
+    return true;
+}
+
+static bool on_range_theirs(const uint8_t *p, size_t n, void *ctx) {
+    range_work_t *w = (range_work_t *)ctx;
+    if (w->plain) return on_range_raw(p, n, ctx);
+    w->theirs += units_of(p, n);
+    return true;
+}
+
+static int by_place(const void *a, const void *b) {
+    const range_end_t *x = (const range_end_t *)a, *y = (const range_end_t *)b;
+    return x->at != y->at ? (x->at < y->at ? -1 : 1) : x->index < y->index ? -1 : x->index > y->index;
+}
+
+wr_err_t wr_ikb_chapter_ranges(wr_client_t *client, const wr_book_t *book, int32_t uid,
+                               wr_range_t *ranges, size_t count) {
+    if (!client || !book || !book->book_id[0] || uid < 0 || (count && !ranges)) return WR_ERR_INVALID_ARG;
+    if (!count) return WR_OK;
+    range_work_t *w = (range_work_t *)wr_alloc(&client->hal, sizeof(*w));
+    range_end_t *ends = (range_end_t *)wr_alloc(&client->hal, 2u * count * sizeof(*ends));
+    offset_conv_work_t *cw = (offset_conv_work_t *)wr_alloc(&client->hal, sizeof(*cw));
+    wr_err_t rc = w && ends && cw ? WR_OK : WR_ERR_NOMEM;
+    if (rc == WR_OK) {
+        memset(w, 0, sizeof(*w));
+        memset(cw, 0, sizeof(*cw));
+        w->client = client;
+        w->ranges = ranges;
+        w->start = ends;
+        w->end = ends + count;
+        w->count = count;
+        w->plain = book->format == WR_FORMAT_TXT;
+        for (size_t i = 0; i < count; ++i) {
+            w->start[i] = (range_end_t){ranges[i].start, (uint32_t)i};
+            w->end[i] = (range_end_t){ranges[i].end, (uint32_t)i};
+            ranges[i].from = ranges[i].to = UINT32_MAX;
+        }
+        qsort(w->start, count, sizeof(*ends), by_place);
+        qsort(w->end, count, sizeof(*ends), by_place);
+        wr_xhtml_cleaner_init(&w->cleaner, on_range_text, w);
+        const wr_reader_t reader = {.on_raw = on_range_raw, .on_text = on_range_theirs, .ctx = w};
+        rc = wr_unpack_raw_chapter(client, book, uid, &reader, NULL, false);
+    }
+    if (rc == WR_OK) {
+        while (w->ends < count) ranges[w->end[w->ends++].index].to = w->last;
+        rc = wr_ikb_open_stdio_chapter(client, book, uid, NULL, &cw->ch);
+    }
+    if (rc == WR_OK) {
+        ikb_alloc_t alloc = make_hal_ikb_alloc(&client->hal);
+        rc = map_ikb_err(ikc_load_meta_and_text(&cw->ch.reader, &alloc, &alloc, &cw->owner, &cw->view));
+        for (size_t i = 0; rc == WR_OK && i < count; ++i) {
+            wr_range_t *r = &ranges[i];
+            uint32_t from = 0u, to = 0u;
+            const bool there = r->from < r->to && r->to != UINT32_MAX &&
+                               ikc_ext_utf16_to_utf8(&cw->view, r->from, &from) == IKB_OK &&
+                               ikc_ext_utf16_to_utf8(&cw->view, r->to, &to) == IKB_OK && from < to;
+            /* A picture right before the first letter. */
+            while (there && to - from > 3u && memcmp(cw->view.text + from, "\xEF\xBF\xBC", 3) == 0) from += 3u;
+            r->from = there ? from : 0u;
+            r->to = there ? to : 0u;
+        }
+        if (cw->owner) alloc.free(alloc.ctx, cw->owner);
+        wr_ikb_close_stdio_chapter(&cw->ch);
+    }
+    wr_free(&client->hal, cw);
+    wr_free(&client->hal, ends);
+    wr_free(&client->hal, w);
+    return rc;
+}
+
+/* ============================================================================
  * Book Merger & Export (Decision D3 Provenance Enforcement, §3)
  * ========================================================================== */
 

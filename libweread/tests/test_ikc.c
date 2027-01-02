@@ -2566,7 +2566,101 @@ static void test_unpack_malformed_utf8_replaces_with_ufffd(void) {
     ASSERT_EQ_INT(rm_rf(root), 0);
 }
 
+/* ---- Ranges of the server ---- */
+
+#define RANGE_HTML "<html><head><title>no</title></head><body><p>\xE4\xB8\x80\xE4\xBA\x8C&amp;\xF0\x9F\x93\x9A\xE4\xB8\x89</p>\r\n" \
+                   "<p><img src=\"../images/in.png\" alt=\"x\"/>AB <b>CD</b></p></body></html>"
+
+static wr_err_t range_http(void *ctx, const wr_http_req_t *req, wr_http_on_header_cb on_hdr,
+                           wr_http_on_body_cb on_body, void *cb_ctx, wr_http_resp_t *resp) {
+    (void)on_hdr;
+    (void)ctx;
+    resp->status_code = 200;
+    wr_buf_t out;
+    wr_buf_init(&out, NULL, 32768);
+    if (strstr(req->url, "bookType=txt")) {
+        const char *txt = "\xEF\xBB\xBFone\r\n\xF0\x9F\x93\x9Atwo";
+        const uint8_t eof[1024] = {0};
+        append_tar_entry(&out, "1.txt", (const uint8_t *)txt, strlen(txt));
+        wr_buf_append(&out, eof, sizeof(eof));
+    } else {
+        const char *two[] = {"\xEF\xBB\xBF" RANGE_HTML, "<p>second</p>"};
+        append_zip_entry(&out, "images/in.png", k_valid_png, sizeof(k_valid_png), false, NULL);
+        append_zip_entry(&out, "Text/1.xhtml", (const uint8_t *)two[0], strlen(two[0]), true, NULL);
+        append_zip_entry(&out, "Text/2.xhtml", (const uint8_t *)two[1], strlen(two[1]), true, NULL);
+    }
+    on_body(out.data, out.len, cb_ctx);
+    wr_buf_free(&out);
+    return WR_OK;
+}
+
+/* Characters before the first place where it says so. */
+static int32_t chars_to(const char *in, const char *what) {
+    int32_t n = 0;
+    for (const char *end = strstr(in, what); in < end; ++in) n += ((uint8_t)*in & 0xC0u) != 0x80u;
+    return n;
+}
+
+static void test_ranges(void) {
+    char root[] = "/tmp/wr_ikc_ranges_XXXXXX";
+    ASSERT_TRUE(mkdtemp(root) != NULL);
+    wr_hal_t hal = {.http_request = range_http, .now_ms = ikc_mock_now_ms, .random_bytes = ikc_mock_random};
+    wr_client_t *c = create_ikc_client(&hal, root);
+    ASSERT_TRUE(c != NULL);
+
+    wr_book_t book = {.book_id = "B_R", .title = "R", .version = 1, .format = WR_FORMAT_EPUB};
+    wr_chapter_t ch = {.chapter_uid = 3, .chapter_idx = 1, .level = 1, .title = "1"};
+    const char *h = RANGE_HTML;
+    const int32_t one = chars_to(h, "\xE4\xB8\x80"), amp = chars_to(h, "&amp;"), ab = chars_to(h, "AB ");
+    wr_range_t r[] = {
+        {ab, ab + 6, 0, 0},              /* AB <b>: the blank at its end does not count */
+        {one, one + 2, 0, 0},
+        {amp + 2, amp + 6, 0, 0},        /* from inside the entity: only the book */
+        {one + 1, amp + 3, 0, 0},        /* to inside the entity */
+        {one - 3, one, 0, 0},            /* nothing but a tag */
+        {one, ab + 1, 0, 0},             /* over two paragraphs and a picture */
+        {chars_to(h, "<img"), ab + 2, 0, 0}, /* not from the picture on */
+        {chars_to(h, "</html>") + 7, 1000000, 0, 0}  /* into the second document */
+    };
+    const char *want[] = {"AB", "\xE4\xB8\x80\xE4\xBA\x8C", "\xF0\x9F\x93\x9A", "\xE4\xBA\x8C", "",
+                          "\xE4\xB8\x80\xE4\xBA\x8C&\xF0\x9F\x93\x9A\xE4\xB8\x89\n\xEF\xBF\xBC\nA", "AB", NULL};
+    ASSERT_EQ_INT(wr_ikb_chapter_ranges(c, &book, 3, r, 1), WR_ERR_STORAGE);
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &book, &ch), WR_OK);
+    ASSERT_EQ_INT(wr_raw_chapter_unpack_to_ikc(c, &book, 3), WR_OK);
+    ASSERT_EQ_INT(wr_ikb_chapter_ranges(c, &book, 3, r, 8), WR_OK);
+
+    ikb_alloc_t alloc = {test_malloc_cb, test_free_cb, NULL};
+    wr_ikb_stdio_chapter_t sch;
+    void *owner = NULL;
+    ikc_chapter_view_t view;
+    ASSERT_EQ_INT(wr_ikb_open_stdio_chapter(c, &book, 3, NULL, &sch), WR_OK);
+    ASSERT_EQ_INT(ikc_load_meta_and_text(&sch.reader, &alloc, &alloc, &owner, &view), IKB_OK);
+    for (int i = 0; i < 7; ++i) {
+        ASSERT_EQ_INT(r[i].to - r[i].from, strlen(want[i]));
+        ASSERT_TRUE(memcmp(view.text + r[i].from, want[i], strlen(want[i])) == 0);
+    }
+    ASSERT_EQ_INT(r[7].to, view.text_size);
+    ASSERT_TRUE(memcmp(view.text + r[7].to - 6, "second", 6) == 0);
+    free(owner);
+    wr_ikb_close_stdio_chapter(&sch);
+
+    /* Plain text: each character counts, also the ends of lines. */
+    wr_book_t txt = {.book_id = "B_T", .title = "T", .version = 1, .format = WR_FORMAT_TXT};
+    wr_range_t t[] = {{3, 6, 0, 0}, {5, 9, 0, 0}};
+    ASSERT_EQ_INT(wr_raw_chapter_save(c, &txt, &ch), WR_OK);
+    ASSERT_EQ_INT(wr_raw_chapter_unpack_to_ikc(c, &txt, 3), WR_OK);
+    ASSERT_EQ_INT(wr_ikb_chapter_ranges(c, &txt, 3, t, 2), WR_OK);
+    ASSERT_EQ_INT(t[0].from, 5);
+    ASSERT_EQ_INT(t[0].to, 9);
+    ASSERT_EQ_INT(t[1].from, 5);
+    ASSERT_EQ_INT(t[1].to, 12);
+
+    wr_client_destroy(c);
+    ASSERT_EQ_INT(rm_rf(root), 0);
+}
+
 int main(void) {
+    RUN_TEST(test_ranges);
     RUN_TEST(test_store_ikc_ikb_inventory_and_cleanup);
     RUN_TEST(test_wrz_unpack_mapping_and_utf16_equivalence);
     RUN_TEST(test_ikc_loaded_view_details);

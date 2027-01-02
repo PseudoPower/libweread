@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include "wr_internal.h"
 #include "epub/zip.h"
+#include "weread/weread_notes.h"
 
 #include <dirent.h>
 #include <stdio.h>
@@ -2201,7 +2202,124 @@ static void test_store_catalog_stream_large(void) {
     wr_client_destroy(c);
 }
 
+/* ---- Underlines, thoughts, replies ---- */
+
+static char notes_url[512], notes_body[512];
+
+static wr_err_t notes_http(void *ctx, const wr_http_req_t *req, wr_http_on_header_cb on_hdr,
+                           wr_http_on_body_cb on_body, void *cb_ctx, wr_http_resp_t *resp) {
+    (void)ctx;
+    (void)on_hdr;
+    snprintf(notes_url, sizeof(notes_url), "%s", req->url);
+    snprintf(notes_body, sizeof(notes_body), "%.*s", (int)req->body_len, req->body ? (const char *)req->body : "");
+    resp->status_code = 200;
+    const char *out = "{\"errcode\":-2010,\"errmsg\":\"no\"}";
+    if (strstr(req->url, "/book/underlines")) {
+        out = "{\"synckey\":1,\"bookId\":\"695233\",\"chapterUid\":94,\"underlines\":["
+              "{\"range\":\"389-528\",\"count\":30600,\"score\":877.63,\"type\":2},"
+              "{\"range\":\"12\"},{\"range\":\"9-9\",\"count\":1},{\"count\":1},"
+              "{\"range\":\"695-706\",\"count\":0,\"type\":0}]}";
+    } else if (strstr(req->url, "/book/readreviews")) {
+        out = "{\"bookId\":\"695233\",\"reviews\":[{\"range\":\"389-528\",\"totalCount\":2660,\"hasMore\":1,"
+              "\"maxIdx\":2,\"synckey\":1779233188,\"pageReviews\":["
+              "{\"reviewId\":\"378_86Qiq9XLA\",\"likesCount\":193,\"commentsCount\":4,\"review\":{\"userVid\":378001216,"
+              "\"content\":\"a \\\"b\\\"\\n\\ud83d\\udcda\",\"abstract\":\"quoted\",\"createTime\":1770821022,"
+              "\"author\":{\"userVid\":378001216,\"name\":\"someone\"}}},"
+              "{\"review\":{\"reviewId\":\"2_B\",\"content\":\"bare\"}},"
+              "{\"reviewId\":\"3_C\",\"review\":{\"content\":\"\"}}]}]}";
+    } else if (strstr(req->url, "/review/single")) {
+        out = "{\"reviewId\":\"378_86Qiq9XLA\",\"review\":{\"content\":\"a\",\"commentsCount\":2,\"comments\":["
+              "{\"commentId\":\"c1\",\"content\":\"first\",\"createTime\":5,\"author\":{\"userVid\":7,\"name\":\"x\"}},"
+              "{\"commentId\":22,\"content\":\"second\",\"replyUser\":{\"name\":\"x\"}}]}}";
+    }
+    on_body((const uint8_t *)out, strlen(out), cb_ctx);
+    return WR_OK;
+}
+
+typedef struct {
+    int n;
+    wr_underline_t u[4];
+    wr_thought_t t[4];
+    char text[4][64], quote[4][64];
+} notes_got_t;
+
+static bool on_got_underline(const wr_underline_t *u, void *ctx) {
+    notes_got_t *g = (notes_got_t *)ctx;
+    if (g->n == 4) return false;
+    g->u[g->n++] = *u;
+    return true;
+}
+
+static bool on_got_thought(const wr_thought_t *t, void *ctx) {
+    notes_got_t *g = (notes_got_t *)ctx;
+    if (g->n == 4) return false;
+    g->t[g->n] = *t;
+    snprintf(g->text[g->n], sizeof(g->text[0]), "%s", t->text);
+    snprintf(g->quote[g->n++], sizeof(g->quote[0]), "%s", t->quote);
+    return true;
+}
+
+static bool on_got_no_more(const wr_thought_t *t, void *ctx) {
+    (void)t;
+    return ++*(int *)ctx < 1;
+}
+
+static void test_notes(void) {
+    wr_hal_t hal = {.http_request = notes_http, .now_ms = mock_now_ms, .random_bytes = mock_random};
+    wr_client_t *c = wr_client_create(&hal, NULL);
+    ASSERT_TRUE(c != NULL);
+    notes_got_t g = {0};
+    wr_thought_page_t page = {0};
+    ASSERT_EQ_INT(wr_chapter_get_underlines(c, "695233", 94, on_got_underline, &g), WR_ERR_NOT_LOGGED_IN);
+    wr_session_t sess = {.vid = "1", .access_token = "tok"};
+    ASSERT_EQ_INT(wr_client_set_session(c, &sess), WR_OK);
+    ASSERT_EQ_INT(wr_chapter_get_underlines(c, "6&x=1", 94, on_got_underline, &g), WR_ERR_INVALID_ARG);
+
+    ASSERT_EQ_INT(wr_chapter_get_underlines(c, "695233", 94, on_got_underline, &g), WR_OK);
+    ASSERT_TRUE(strstr(notes_url, "/book/underlines?bookId=695233&chapterUid=94") != NULL);
+    ASSERT_EQ_INT(g.n, 2);
+    ASSERT_EQ_INT(g.u[0].start, 389);
+    ASSERT_EQ_INT(g.u[0].end, 528);
+    ASSERT_EQ_INT(g.u[0].people, 30600);
+    ASSERT_EQ_INT(g.u[1].people, 0);
+
+    memset(&g, 0, sizeof(g));
+    ASSERT_EQ_INT(wr_range_get_thoughts(c, "695233", 94, 389, 528, 99, &page, on_got_thought, &g), WR_OK);
+    ASSERT_TRUE(strstr(notes_body, "\"range\":\"389-528\",\"maxIdx\":0,\"count\":20,\"synckey\":0") != NULL);
+    ASSERT_EQ_INT(g.n, 2);
+    ASSERT_EQ_STR(g.t[0].id, "378_86Qiq9XLA");
+    ASSERT_EQ_STR(g.t[0].author, "someone");
+    ASSERT_EQ_STR(g.t[0].author_id, "378001216");
+    ASSERT_EQ_STR(g.text[0], "a \"b\"\n\xF0\x9F\x93\x9A");
+    ASSERT_EQ_STR(g.quote[0], "quoted");
+    ASSERT_EQ_INT(g.t[0].likes, 193);
+    ASSERT_EQ_INT(g.t[0].replies, 4);
+    ASSERT_EQ_INT(g.t[0].created, 1770821022);
+    ASSERT_EQ_STR(g.t[1].id, "2_B");
+    ASSERT_EQ_STR(g.t[1].author, "");
+    ASSERT_EQ_INT(page.total, 2660);
+    ASSERT_TRUE(page.more);
+    ASSERT_EQ_INT(page.next, 2);
+    int n = 0;
+    ASSERT_EQ_INT(wr_range_get_thoughts(c, "695233", 94, 389, 528, 2, &page, on_got_no_more, &n), WR_ERR_ABORTED);
+    ASSERT_TRUE(strstr(notes_body, "\"maxIdx\":2,\"count\":2,\"synckey\":1779233188") != NULL);
+
+    memset(&g, 0, sizeof(g));
+    memset(&page, 0, sizeof(page));
+    ASSERT_EQ_INT(wr_thought_get_replies(c, "378_86Qiq9XLA", 10, &page, on_got_thought, &g), WR_OK);
+    ASSERT_EQ_INT(g.n, 2);
+    ASSERT_EQ_STR(g.t[0].id, "c1");
+    ASSERT_EQ_STR(g.t[0].author, "x");
+    ASSERT_EQ_STR(g.t[1].id, "22");
+    ASSERT_EQ_STR(g.t[1].reply_to, "x");
+    ASSERT_EQ_STR(g.text[1], "second");
+    ASSERT_EQ_INT(page.total, 2);
+    ASSERT_TRUE(!page.more);
+    wr_client_destroy(c);
+}
+
 int main(void) {
+    RUN_TEST(test_notes);
     RUN_TEST(test_sha256_and_anti_replay);
     RUN_TEST(test_base64_and_aes128);
     RUN_TEST(test_json_parser);
