@@ -22,6 +22,9 @@ struct wr_hal_esp32 {
     void *request_ctx;
     bool (*cancelled)(void *);
     void (*socket_changed)(void *, int);
+    bool keep_connection;
+    esp_http_client_handle_t kept; /* connected and idle, or NULL */
+    int64_t kept_at;
 };
 
 /* ============================================================================
@@ -46,13 +49,35 @@ static bool cancelled(const wr_hal_esp32_t *p) {
     return p->cancelled && p->cancelled(p->request_ctx);
 }
 
-static wr_err_t esp32_http_request(void *ctx,
-                                   const wr_http_req_t *req,
-                                   wr_http_on_header_cb on_header,
-                                   wr_http_on_body_cb on_body,
-                                   void *cb_ctx,
-                                   wr_http_resp_t *resp) {
-    wr_hal_esp32_t *p = ctx;
+#define KEEP_US (10 * 1000000LL)
+
+static void drop_kept(wr_hal_esp32_t *p) {
+    if (p->kept) esp_http_client_cleanup(p->kept);
+    p->kept = NULL;
+}
+
+/* The client of the last request, if its connection may still be up. Takes it out of p. */
+static esp_http_client_handle_t take_kept(wr_hal_esp32_t *p, const esp_http_client_config_t *cfg) {
+    if (p->kept && (esp_timer_get_time() - p->kept_at > KEEP_US ||
+                    esp_http_client_set_url(p->kept, cfg->url) != ESP_OK ||
+                    esp_http_client_set_method(p->kept, cfg->method) != ESP_OK ||
+                    esp_http_client_set_timeout_ms(p->kept, cfg->timeout_ms) != ESP_OK ||
+                    esp_http_client_set_user_data(p->kept, cfg->user_data) != ESP_OK))
+        drop_kept(p);
+    esp_http_client_handle_t client = p->kept;
+    p->kept = NULL;
+    return client;
+}
+
+/* *stale: an old connection turned out to be closed, nothing was answered. */
+static wr_err_t request_once(wr_hal_esp32_t *p,
+                             const wr_http_req_t *req,
+                             wr_http_on_header_cb on_header,
+                             wr_http_on_body_cb on_body,
+                             void *cb_ctx,
+                             wr_http_resp_t *resp,
+                             bool *stale) {
+    *stale = false;
     if (!p || !req || !req->url || !resp || req->body_len > INT_MAX ||
         (req->body_len && !req->body) || strncmp(req->url, "https://", 8)) return WR_ERR_INVALID_ARG;
     resp->status_code = 0;
@@ -72,7 +97,9 @@ static wr_err_t esp32_http_request(void *ctx,
         .event_handler = esp_http_event_handler,
         .user_data = &cb,
     };
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    esp_http_client_handle_t client = take_kept(p, &cfg);
+    const bool reused = client != NULL;
+    if (!client) client = esp_http_client_init(&cfg);
     if (!client) return WR_ERR_NOMEM;
     wr_err_t rc = WR_ERR_HTTP;
     char *buffer = NULL;
@@ -84,7 +111,10 @@ static wr_err_t esp32_http_request(void *ctx,
 
     /* perform() handles 401 as HTTP authentication and can swallow the
      * response needed for token refresh. Stream the original status/body. */
-    if (esp_http_client_open(client, (int)req->body_len) != ESP_OK) goto done;
+    if (esp_http_client_open(client, (int)req->body_len) != ESP_OK) {
+        *stale = reused;
+        goto done;
+    }
 #if ESP_IDF_VERSION_MAJOR >= 6
     if (p->socket_changed) p->socket_changed(p->request_ctx, esp_http_client_get_socket(client));
 #endif
@@ -97,7 +127,10 @@ static wr_err_t esp32_http_request(void *ctx,
     int64_t left = (deadline - esp_timer_get_time()) / 1000;
     if (cancelled(p) || left <= 0 || esp_http_client_set_timeout_ms(client, (int)left) != ESP_OK) goto done;
     int64_t length = esp_http_client_fetch_headers(client);
-    if (length < 0) goto done;
+    if (length < 0) {
+        *stale = reused && length != -ESP_ERR_HTTP_EAGAIN; /* not after a timeout */
+        goto done;
+    }
     resp->status_code = esp_http_client_get_status_code(client);
     if (resp->status_code <= 0) goto done;
     if (resp->status_code == 204 || resp->status_code == 304 ||
@@ -133,8 +166,31 @@ static wr_err_t esp32_http_request(void *ctx,
 done:
     if (p->socket_changed) p->socket_changed(p->request_ctx, -1);
     free(buffer);
-    esp_http_client_cleanup(client);
-    return cancelled(p) ? WR_ERR_ABORTED : rc;
+    if (cancelled(p)) rc = WR_ERR_ABORTED;
+    bool keep = p->keep_connection && rc == WR_OK && resp->status_code == 200 &&
+                esp_http_client_is_complete_data_received(client) && esp_http_client_is_persistent_connection(client);
+    for (size_t i = 0; keep && i < req->header_count; i++)
+        keep = esp_http_client_delete_header(client, req->headers[i].name) == ESP_OK;
+    if (keep) {
+        esp_http_client_set_user_data(client, NULL); /* cb ends here */
+        p->kept = client;
+        p->kept_at = esp_timer_get_time();
+    } else {
+        esp_http_client_cleanup(client);
+    }
+    return rc;
+}
+
+static wr_err_t esp32_http_request(void *ctx,
+                                   const wr_http_req_t *req,
+                                   wr_http_on_header_cb on_header,
+                                   wr_http_on_body_cb on_body,
+                                   void *cb_ctx,
+                                   wr_http_resp_t *resp) {
+    bool stale;
+    wr_err_t rc = request_once(ctx, req, on_header, on_body, cb_ctx, resp, &stale);
+    if (stale && rc != WR_ERR_ABORTED) rc = request_once(ctx, req, on_header, on_body, cb_ctx, resp, &stale);
+    return rc;
 }
 
 /* ============================================================================
@@ -250,6 +306,7 @@ wr_hal_esp32_t *wr_hal_esp32_create(const wr_hal_esp32_cfg_t *cfg) {
         p->request_ctx = cfg->request_ctx;
         p->cancelled = cfg->cancelled;
         p->socket_changed = cfg->socket_changed;
+        p->keep_connection = cfg->keep_connection;
     }
     return p;
 }
@@ -271,6 +328,7 @@ void wr_hal_esp32_fill(wr_hal_esp32_t *p, wr_hal_t *out_hal) {
 }
 
 void wr_hal_esp32_destroy(wr_hal_esp32_t *p) {
+    if (p) drop_kept(p);
     free(p);
 }
 

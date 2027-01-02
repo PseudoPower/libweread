@@ -18,6 +18,9 @@ typedef struct {
     void *request_ctx;
     bool (*cancelled)(void *ctx);
     void (*socket_changed)(void *ctx, int fd);
+    /* Keep the connection for a next request to the same host within ten
+     * seconds, which saves a TLS handshake. For one worker only. */
+    bool keep_connection;
 } wr_hal_esp32_cfg_t;
 
 /*
