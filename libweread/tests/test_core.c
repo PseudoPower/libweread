@@ -2219,6 +2219,14 @@ static wr_err_t notes_http(void *ctx, const wr_http_req_t *req, wr_http_on_heade
               "{\"range\":\"389-528\",\"count\":30600,\"score\":877.63,\"type\":2},"
               "{\"range\":\"12\"},{\"range\":\"9-9\",\"count\":1},{\"count\":1},"
               "{\"range\":\"695-706\",\"count\":0,\"type\":0}]}";
+    } else if (strstr(req->url, "/book/readreviews") && strstr(notes_body, "\"range\":\"7-9\"")) {
+        out = "{\"reviews\":[{\"range\":\"12-15\",\"totalCount\":1,\"pageReviews\":["
+              "{\"reviewId\":\"r3\",\"review\":{\"content\":\"third\"}}]},"
+              "{\"range\":\"100-200\",\"pageReviews\":[{\"reviewId\":\"no\",\"review\":{\"content\":\"not asked\"}}]},7,"
+              "{\"pageReviews\":[{\"reviewId\":\"no\",\"review\":{\"content\":\"about what\"}}]},"
+              "{\"range\":\"1-5\",\"totalCount\":9,\"hasMore\":1,\"maxIdx\":2,\"synckey\":4,\"pageReviews\":["
+              "{\"reviewId\":\"r1\",\"review\":{\"content\":\"first\"}},{\"reviewId\":\"r2\",\"review\":{\"content\":\"second\"}}]},"
+              "{\"range\":\"1-5\",\"pageReviews\":[{\"reviewId\":\"no\",\"review\":{\"content\":\"twice\"}}]}]}";
     } else if (strstr(req->url, "/book/readreviews")) {
         out = "{\"bookId\":\"695233\",\"reviews\":[{\"range\":\"389-528\",\"totalCount\":2660,\"hasMore\":1,"
               "\"maxIdx\":2,\"synckey\":1779233188,\"pageReviews\":["
@@ -2264,6 +2272,19 @@ static bool on_got_no_more(const wr_thought_t *t, void *ctx) {
     return ++*(int *)ctx < 1;
 }
 
+static bool on_got_asked(uint32_t which, const wr_thought_t *t, void *ctx) {
+    char *all = (char *)ctx;
+    const size_t n = strlen(all);
+    snprintf(all + n, 64u - n, "%u:%s ", (unsigned)which, t->id);
+    return true;
+}
+
+static bool on_got_enough(uint32_t which, const wr_thought_t *t, void *ctx) {
+    (void)which;
+    (void)t;
+    return ++*(int *)ctx < 2;
+}
+
 static void test_notes(void) {
     wr_hal_t hal = {.http_request = notes_http, .now_ms = mock_now_ms, .random_bytes = mock_random};
     wr_client_t *c = wr_client_create(&hal, NULL);
@@ -2305,7 +2326,26 @@ static void test_notes(void) {
     ASSERT_EQ_INT(page.next, 2);
     int n = 0;
     ASSERT_EQ_INT(wr_range_get_thoughts(c, "695233", 94, 389, 528, 2, &page, on_got_no_more, &n), WR_ERR_ABORTED);
-    ASSERT_TRUE(strstr(notes_body, "\"maxIdx\":2,\"count\":2,\"synckey\":1779233188") != NULL);
+    ASSERT_TRUE(strstr(notes_body, "\"maxIdx\":2,\"count\":2,\"synckey\":0") != NULL);
+
+    wr_thought_ask_t asks[WR_MAX_ASKS + 1] = {{1, 5, {0}, true}, {7, 9, {8, true, 3, 6}, true}, {12, 15, {0}, false}};
+    char all[64] = "";
+    ASSERT_EQ_INT(wr_ranges_get_thoughts(c, "695233", 94, asks, 3, 3, on_got_asked, all), WR_OK);
+    ASSERT_EQ_STR(notes_body, "{\"bookId\":\"695233\",\"chapterUid\":94,\"reviews\":["
+                              "{\"range\":\"1-5\",\"maxIdx\":0,\"count\":3,\"synckey\":0},"
+                              "{\"range\":\"7-9\",\"maxIdx\":3,\"count\":3,\"synckey\":0},"
+                              "{\"range\":\"12-15\",\"maxIdx\":0,\"count\":3,\"synckey\":0}]}");
+    ASSERT_EQ_STR(all, "2:r3 0:r1 0:r2 ");
+    ASSERT_TRUE(asks[0].answered && !asks[1].answered && asks[2].answered);
+    ASSERT_EQ_INT(asks[0].page.total, 9);
+    ASSERT_EQ_INT(asks[0].page.next, 2);
+    ASSERT_EQ_INT(asks[1].page.next, 3);
+    ASSERT_TRUE(asks[0].page.more && !asks[2].page.more);
+    n = 0;
+    ASSERT_EQ_INT(wr_ranges_get_thoughts(c, "695233", 94, asks, 3, 3, on_got_enough, &n), WR_ERR_ABORTED);
+    ASSERT_EQ_INT(n, 2);
+    ASSERT_EQ_INT(wr_ranges_get_thoughts(c, "695233", 94, asks, WR_MAX_ASKS + 1, 3, on_got_asked, all), WR_ERR_INVALID_ARG);
+    ASSERT_EQ_INT(wr_ranges_get_thoughts(c, "695233", 94, asks, 4, 3, on_got_asked, all), WR_ERR_INVALID_ARG);
 
     memset(&g, 0, sizeof(g));
     memset(&page, 0, sizeof(page));

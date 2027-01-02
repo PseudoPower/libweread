@@ -19,6 +19,7 @@ extern "C" {
 
 #define WR_MAX_REVIEW_ID_LEN 80
 #define WR_MAX_THOUGHTS      20 /* in one request */
+#define WR_MAX_ASKS          20 /* ranges in one request */
 
 typedef struct {
     int32_t start, end;
@@ -42,11 +43,19 @@ typedef struct {
     int32_t total;
     bool    more;
     int32_t next;    /* for the next page */
-    int64_t synckey; /* and this */
+    int64_t synckey; /* as the server said it, not used for that */
 } wr_thought_page_t;
 
 typedef bool (*wr_underline_cb)(const wr_underline_t *u, void *user_ctx);
 typedef bool (*wr_thought_cb)(const wr_thought_t *t, void *user_ctx);
+
+typedef struct {
+    int32_t             start, end;
+    wr_thought_page_t   page;     /* as for one range; stays as it was without an answer */
+    bool                answered; /* set by the request */
+} wr_thought_ask_t;
+
+typedef bool (*wr_thoughts_cb)(uint32_t which, const wr_thought_t *t, void *user_ctx);
 
 /* GET /book/underlines: all of one chapter. */
 wr_err_t wr_chapter_get_underlines(wr_client_t *client, const char *book_id, int32_t chapter_uid,
@@ -57,6 +66,13 @@ wr_err_t wr_chapter_get_underlines(wr_client_t *client, const char *book_id, int
 wr_err_t wr_range_get_thoughts(wr_client_t *client, const char *book_id, int32_t chapter_uid,
                                int32_t start, int32_t end, int32_t count, wr_thought_page_t *page,
                                wr_thought_cb on_thought, void *user_ctx);
+
+/* The same about up to WR_MAX_ASKS ranges of a chapter at once, at most count
+ * thoughts for each. which: the place in asks. An answer takes about 1.5 KB for a
+ * thought on its way, whatever its length. */
+wr_err_t wr_ranges_get_thoughts(wr_client_t *client, const char *book_id, int32_t chapter_uid,
+                                wr_thought_ask_t *asks, uint32_t asks_count, int32_t count,
+                                wr_thoughts_cb on_thought, void *user_ctx);
 
 /* GET /review/single: the replies to one thought, oldest first. */
 wr_err_t wr_thought_get_replies(wr_client_t *client, const char *review_id, int32_t count,

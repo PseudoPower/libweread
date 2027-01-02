@@ -167,12 +167,6 @@ static bool on_reply_elem(const wr_json_val_t *e, size_t index, void *ctx) {
     return e->type != WR_JSON_OBJECT || give((thought_iter_t *)ctx, e, e, true);
 }
 
-static bool first_elem(const wr_json_val_t *e, size_t index, void *ctx) {
-    (void)index;
-    *(wr_json_val_t *)ctx = *e;
-    return false;
-}
-
 static void page_of(const wr_json_val_t *o, wr_thought_page_t *page) {
     page->total = get_int(o, "totalCount");
     page->more = get_int(o, "hasMore") != 0;
@@ -182,41 +176,103 @@ static void page_of(const wr_json_val_t *o, wr_thought_page_t *page) {
 
 static int32_t clamp_count(int32_t n) { return n < 1 ? 1 : n > WR_MAX_THOUGHTS ? WR_MAX_THOUGHTS : n; }
 
-wr_err_t wr_range_get_thoughts(wr_client_t *client, const char *book_id, int32_t uid,
-                               int32_t start, int32_t end, int32_t count, wr_thought_page_t *page,
-                               wr_thought_cb on_thought, void *ctx) {
-    if (!client || !valid_id(book_id, WR_MAX_BOOK_ID_LEN) || uid < 0 || start < 0 || end <= start ||
-        !page || !on_thought) return WR_ERR_INVALID_ARG;
+typedef struct {
+    thought_iter_t it;
+    wr_thoughts_cb cb;
+    void *ctx;
+    wr_thought_ask_t *asks;
+    uint32_t count, which;
+} asks_iter_t;
+
+static bool on_asked_thought(const wr_thought_t *t, void *ctx) {
+    asks_iter_t *k = (asks_iter_t *)ctx;
+    return k->cb(k->which, t, k->ctx);
+}
+
+static bool on_entry(const wr_json_val_t *e, size_t index, void *ctx) {
+    asks_iter_t *k = (asks_iter_t *)ctx;
+    wr_json_val_t v;
+    char at[32];
+    int32_t start, end;
+    (void)index;
+    if (e->type != WR_JSON_OBJECT) return true;
+    uint32_t i = 0;
+    if (k->count != 1u) { /* one is the answer, whatever it says it is about */
+        if (!wr_json_obj_get(e, "range", &v) || v.type != WR_JSON_STRING || !wr_json_get_str(&v, at, sizeof(at)) ||
+            !parse_range(at, &start, &end)) return true;
+        while (i < k->count && (k->asks[i].start != start || k->asks[i].end != end)) i++;
+        if (i == k->count) return true;
+    }
+    if (k->asks[i].answered) return true;
+    k->asks[i].answered = true;
+    k->which = i;
+    memset(&k->asks[i].page, 0, sizeof(k->asks[i].page));
+    page_of(e, &k->asks[i].page);
+    if (wr_json_obj_get(e, "pageReviews", &v) && v.type == WR_JSON_ARRAY) wr_json_array_foreach(&v, on_thought_elem, &k->it);
+    return k->it.rc == WR_OK;
+}
+
+wr_err_t wr_ranges_get_thoughts(wr_client_t *client, const char *book_id, int32_t uid,
+                                wr_thought_ask_t *asks, uint32_t asks_count, int32_t count,
+                                wr_thoughts_cb on_thought, void *ctx) {
+    if (!client || !valid_id(book_id, WR_MAX_BOOK_ID_LEN) || uid < 0 || !asks || asks_count == 0u ||
+        asks_count > WR_MAX_ASKS || !on_thought) return WR_ERR_INVALID_ARG;
+    for (uint32_t i = 0; i < asks_count; i++) {
+        if (asks[i].start < 0 || asks[i].end <= asks[i].start) return WR_ERR_INVALID_ARG;
+        asks[i].answered = false;
+    }
     wr_clear_last_error(client);
-    char req[WR_MAX_BOOK_ID_LEN + 192];
-    snprintf(req, sizeof(req),
-             "{\"bookId\":\"%s\",\"chapterUid\":%ld,\"reviews\":[{\"range\":\"%ld-%ld\","
-             "\"maxIdx\":%ld,\"count\":%ld,\"synckey\":%lld}]}",
-             book_id, (long)uid, (long)start, (long)end, (long)page->next, (long)clamp_count(count),
-             (long long)page->synckey);
+    const size_t cap = WR_MAX_BOOK_ID_LEN + 64u + asks_count * 128u;
+    char *req = (char *)wr_alloc(&client->hal, cap);
+    if (!req) return WR_ERR_NOMEM;
+    size_t n = (size_t)snprintf(req, cap, "{\"bookId\":\"%s\",\"chapterUid\":%ld,\"reviews\":[", book_id, (long)uid);
+    /* With the synckey of the page before, the server says only what is new since: nothing. */
+    for (uint32_t i = 0; i < asks_count; i++) {
+        n += (size_t)snprintf(req + n, cap - n, "%s{\"range\":\"%ld-%ld\",\"maxIdx\":%ld,\"count\":%ld,\"synckey\":0}",
+                              i ? "," : "", (long)asks[i].start, (long)asks[i].end, (long)asks[i].page.next,
+                              (long)clamp_count(count));
+    }
+    snprintf(req + n, cap - n, "]}");
     wr_buf_t body;
     wr_buf_init(&body, &client->hal, MAX_BODY);
     wr_err_t rc = wr_http_request_json(client, WR_HTTP_POST, "/book/readreviews", true, true, req, 0u, &body);
+    wr_free(&client->hal, req);
     if (rc == WR_OK) {
-        wr_json_val_t root, list, entry = {WR_JSON_INVALID, NULL, 0};
-        thought_iter_t it = {client, on_thought, ctx, WR_OK, 0};
+        wr_json_val_t root, list;
+        asks_iter_t k = {{client, on_asked_thought, NULL, WR_OK, 0}, on_thought, ctx, asks, asks_count, 0u};
+        k.it.ctx = &k;
         if (!wr_json_parse_root((const char *)body.data, body.len, &root) || root.type != WR_JSON_OBJECT) {
             rc = WR_ERR_JSON;
         } else {
-            memset(page, 0, sizeof(*page));
             if (wr_json_obj_get(&root, "reviews", &list) && list.type == WR_JSON_ARRAY) {
-                wr_json_array_foreach(&list, first_elem, &entry);
+                wr_json_array_foreach(&list, on_entry, &k);
             }
-            if (entry.type == WR_JSON_OBJECT) {
-                page_of(&entry, page);
-                if (wr_json_obj_get(&entry, "pageReviews", &list) && list.type == WR_JSON_ARRAY) {
-                    wr_json_array_foreach(&list, on_thought_elem, &it);
-                }
-            }
-            rc = it.rc;
+            rc = k.it.rc;
         }
     }
     wr_buf_free(&body);
+    return rc;
+}
+
+typedef struct {
+    wr_thought_cb cb;
+    void *ctx;
+} one_iter_t;
+
+static bool on_one(uint32_t which, const wr_thought_t *t, void *ctx) {
+    (void)which;
+    return ((one_iter_t *)ctx)->cb(t, ((one_iter_t *)ctx)->ctx);
+}
+
+wr_err_t wr_range_get_thoughts(wr_client_t *client, const char *book_id, int32_t uid,
+                               int32_t start, int32_t end, int32_t count, wr_thought_page_t *page,
+                               wr_thought_cb on_thought, void *ctx) {
+    if (!page || !on_thought) return WR_ERR_INVALID_ARG;
+    wr_thought_ask_t ask = {start, end, *page, false};
+    one_iter_t one = {on_thought, ctx};
+    const wr_err_t rc = wr_ranges_get_thoughts(client, book_id, uid, &ask, 1u, count, on_one, &one);
+    if (rc == WR_OK && !ask.answered) memset(&ask.page, 0, sizeof(ask.page));
+    *page = ask.page;
     return rc;
 }
 
