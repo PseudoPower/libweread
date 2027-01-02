@@ -2222,13 +2222,13 @@ static wr_err_t notes_http(void *ctx, const wr_http_req_t *req, wr_http_on_heade
     } else if (strstr(req->url, "/book/readreviews")) {
         out = "{\"bookId\":\"695233\",\"reviews\":[{\"range\":\"389-528\",\"totalCount\":2660,\"hasMore\":1,"
               "\"maxIdx\":2,\"synckey\":1779233188,\"pageReviews\":["
-              "{\"reviewId\":\"378_86Qiq9XLA\",\"likesCount\":193,\"commentsCount\":4,\"review\":{\"userVid\":378001216,"
+              "{\"reviewId\":\"378_86Qiq9XLA\",\"likesCount\":193,\"commentsCount\":4,\"review\":{\"userVid\":378001216,\"range\":\"392-528\","
               "\"content\":\"a \\\"b\\\"\\n\\ud83d\\udcda\",\"abstract\":\"quoted\",\"createTime\":1770821022,"
               "\"author\":{\"userVid\":378001216,\"name\":\"someone\"}}},"
               "{\"review\":{\"reviewId\":\"2_B\",\"content\":\"bare\"}},"
               "{\"reviewId\":\"3_C\",\"review\":{\"content\":\"\"}}]}]}";
     } else if (strstr(req->url, "/review/single")) {
-        out = "{\"reviewId\":\"378_86Qiq9XLA\",\"review\":{\"content\":\"a\",\"commentsCount\":2,\"comments\":["
+        out = "{\"reviewId\":\"378_86Qiq9XLA\",\"review\":{\"content\":\"a\",\"commentsCount\":3,\"comments\":["
               "{\"commentId\":\"c1\",\"content\":\"first\",\"createTime\":5,\"author\":{\"userVid\":7,\"name\":\"x\"}},"
               "{\"commentId\":22,\"content\":\"second\",\"replyUser\":{\"name\":\"x\"}}]}}";
     }
@@ -2292,6 +2292,9 @@ static void test_notes(void) {
     ASSERT_EQ_STR(g.t[0].author_id, "378001216");
     ASSERT_EQ_STR(g.text[0], "a \"b\"\n\xF0\x9F\x93\x9A");
     ASSERT_EQ_STR(g.quote[0], "quoted");
+    ASSERT_EQ_INT(g.t[0].start, 392);
+    ASSERT_EQ_INT(g.t[0].end, 528);
+    ASSERT_EQ_INT(g.t[1].end, 0);
     ASSERT_EQ_INT(g.t[0].likes, 193);
     ASSERT_EQ_INT(g.t[0].replies, 4);
     ASSERT_EQ_INT(g.t[0].created, 1770821022);
@@ -2313,7 +2316,12 @@ static void test_notes(void) {
     ASSERT_EQ_STR(g.t[1].id, "22");
     ASSERT_EQ_STR(g.t[1].reply_to, "x");
     ASSERT_EQ_STR(g.text[1], "second");
-    ASSERT_EQ_INT(page.total, 2);
+    ASSERT_EQ_INT(page.total, 3);
+    ASSERT_TRUE(page.more);
+    ASSERT_EQ_INT(page.next, 2);
+    memset(&g, 0, sizeof(g));
+    ASSERT_EQ_INT(wr_thought_get_replies(c, "378_86Qiq9XLA", 10, &page, on_got_thought, &g), WR_OK);
+    ASSERT_TRUE(strstr(notes_url, "commentsMaxIdx=2&") != NULL);
     ASSERT_TRUE(!page.more);
     wr_client_destroy(c);
 }

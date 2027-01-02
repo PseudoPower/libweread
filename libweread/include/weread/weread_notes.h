@@ -10,8 +10,8 @@ extern "C" {
 /* ============================================================================
  * What other readers underlined and thought (read only)
  *
- * The names of the endpoints and fields come from descriptions by third
- * parties. A field that is missing reads as 0 or "", it is not an error.
+ * Checked with a real account in January 2027, except for plain text books. A
+ * field that is missing reads as 0 or "", it is not an error.
  *
  * Ranges count the characters of the chapter as it came, tags included; see
  * wr_ikb_chapter_ranges() in weread_ikb.h.
@@ -33,14 +33,15 @@ typedef struct {
     int64_t     created;  /* Unix seconds */
     int32_t     likes;
     int32_t     replies;
+    int32_t     start, end; /* its own range, which may only overlap the one asked for; both 0 = not told */
     const char *text;     /* only during the callback, never NULL */
-    const char *quote;    /* the underlined words, maybe shortened */
+    const char *quote;    /* the words of its own range, maybe shortened */
 } wr_thought_t;
 
 typedef struct {
     int32_t total;
     bool    more;
-    int32_t next;    /* max_idx for the next page */
+    int32_t next;    /* for the next page */
     int64_t synckey; /* and this */
 } wr_thought_page_t;
 

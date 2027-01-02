@@ -103,6 +103,7 @@ typedef struct {
     wr_thought_cb cb;
     void *ctx;
     wr_err_t rc;
+    int32_t seen;
 } thought_iter_t;
 
 /* A copy without escapes, NULL when there is no memory. */
@@ -129,6 +130,10 @@ static bool give(thought_iter_t *it, const wr_json_val_t *outer, const wr_json_v
         if (!t.author_id[0]) get_id(&who, "userVid", t.author_id, sizeof(t.author_id));
     }
     if (reply && get_obj(inner, "replyUser", &who)) get_id(&who, "name", t.reply_to, sizeof(t.reply_to));
+    wr_json_val_t range;
+    char at[32];
+    if (wr_json_obj_get(inner, "range", &range) && range.type == WR_JSON_STRING && wr_json_get_str(&range, at, sizeof(at)) &&
+        !parse_range(at, &t.start, &t.end)) t.start = t.end = 0;
     t.created = get_long(inner, "createTime");
     t.likes = get_int(outer, "likesCount");
     t.replies = get_int(outer, "commentsCount");
@@ -158,6 +163,7 @@ static bool on_thought_elem(const wr_json_val_t *e, size_t index, void *ctx) {
 
 static bool on_reply_elem(const wr_json_val_t *e, size_t index, void *ctx) {
     (void)index;
+    ++((thought_iter_t *)ctx)->seen;
     return e->type != WR_JSON_OBJECT || give((thought_iter_t *)ctx, e, e, true);
 }
 
@@ -193,7 +199,7 @@ wr_err_t wr_range_get_thoughts(wr_client_t *client, const char *book_id, int32_t
     wr_err_t rc = wr_http_request_json(client, WR_HTTP_POST, "/book/readreviews", true, true, req, 0u, &body);
     if (rc == WR_OK) {
         wr_json_val_t root, list, entry = {WR_JSON_INVALID, NULL, 0};
-        thought_iter_t it = {client, on_thought, ctx, WR_OK};
+        thought_iter_t it = {client, on_thought, ctx, WR_OK, 0};
         if (!wr_json_parse_root((const char *)body.data, body.len, &root) || root.type != WR_JSON_OBJECT) {
             rc = WR_ERR_JSON;
         } else {
@@ -220,7 +226,7 @@ wr_err_t wr_thought_get_replies(wr_client_t *client, const char *review_id, int3
     wr_clear_last_error(client);
     char path[WR_MAX_REVIEW_ID_LEN + 160];
     snprintf(path, sizeof(path),
-             "/review/single?reviewId=%s&commentsCount=%ld&commentsDirection=1&commentsMaxIdx=%ld"
+             "/review/single?reviewId=%s&commentsCount=%ld&commentsDirection=0&commentsMaxIdx=%ld"
              "&likesCount=0&likesDirection=0&synckey=0",
              review_id, (long)clamp_count(count), (long)page->next);
     wr_buf_t body;
@@ -228,7 +234,8 @@ wr_err_t wr_thought_get_replies(wr_client_t *client, const char *review_id, int3
     wr_err_t rc = wr_http_request_json(client, WR_HTTP_GET, path, true, true, NULL, 0u, &body);
     if (rc == WR_OK) {
         wr_json_val_t root, at, list;
-        thought_iter_t it = {client, on_reply, ctx, WR_OK};
+        const int32_t from = page->next;
+        thought_iter_t it = {client, on_reply, ctx, WR_OK, 0};
         if (!wr_json_parse_root((const char *)body.data, body.len, &root) || root.type != WR_JSON_OBJECT) {
             rc = WR_ERR_JSON;
         } else {
@@ -239,12 +246,13 @@ wr_err_t wr_thought_get_replies(wr_client_t *client, const char *review_id, int3
                 if (!get_obj(&at, "review", &at)) break;
             }
             page->total = get_int(&at, "commentsCount");
-            page->more = get_int(&at, "commentsHasMore") != 0;
-            page->next = get_int(&at, "commentsMaxIdx");
             page->synckey = 0;
             if (wr_json_obj_get(&at, "comments", &list) && list.type == WR_JSON_ARRAY) {
                 wr_json_array_foreach(&list, on_reply_elem, &it);
             }
+            /* The answer does not say so; the index is that of a reply. */
+            page->next = from + it.seen;
+            page->more = it.seen > 0 && page->next < page->total;
             rc = it.rc;
         }
     }
